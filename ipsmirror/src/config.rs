@@ -25,7 +25,8 @@ pub struct Config {
     #[serde(default)]
     pub offline: bool,
     /// The number of parallel requests to sources, in total and to each. The
-    /// total should be higher, so that a slow source does not block others.
+    /// total should be higher, so that a slow source does not block others. With
+    /// a total of 1, even the test of a source that has failed can delay clients.
     #[serde(default = "max_requests")]
     pub max_requests: NonZeroU16,
     #[serde(default = "max_requests_per_source")]

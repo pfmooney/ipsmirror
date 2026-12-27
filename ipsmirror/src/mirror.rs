@@ -211,8 +211,8 @@ impl Mirror {
         ensure!(!self.config.offline, "the `offline` setting is on");
         parse_source_url(&live.repo.sources().main).context("cannot use the main source")?;
         ensure!(
-            !live.is_main_down(),
-            "main source {} is down, and is used again once it responds",
+            live.want_main(),
+            "main source {} is down, and will be checked again: retry in a minute",
             live.repo.sources().main
         );
         let mut check = live.check_catalog(true);
@@ -420,7 +420,7 @@ impl LiveRepo {
     /// The time counts from the start of the check, so that a source that does
     /// not respond delays clients only once.
     pub async fn refresh_if_due(self: &Arc<Self>) -> Result<(), StoreError> {
-        if self.is_main_down() {
+        if !self.want_main() {
             return Ok(());
         }
         let check = self.check_catalog(false);
@@ -450,6 +450,11 @@ impl LiveRepo {
 
     fn is_main_down(&self) -> bool {
         self.upstream.as_ref().is_none_or(Upstream::is_main_down)
+    }
+
+    /// Like [`Upstream::want_main`].
+    fn want_main(&self) -> bool {
+        self.upstream.as_ref().is_some_and(Upstream::want_main)
     }
 
     /// Returns the check that is in progress, or a new one. Unless forced, the

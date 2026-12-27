@@ -158,10 +158,16 @@ must not pass such delays on.
   clients do not retry.
 - The cost of finding out that a source is down is paid once. From then on no
   client request waits for it: the last good catalog is served at once, and files
-  come from other sources or fail immediately. A background task probes the source
-  regularly until it answers again. As it may answer nothing but that, it comes
-  after working sources until a backoff is over. Only then does a client have to
-  wait again, which happens at growing intervals of up to an hour.
+  come from other sources or fail immediately. Such requests also have the
+  source probed in the background, by a small request at most every 10 seconds,
+  until it answers again. As it may answer nothing but that, clients use it only
+  if no other source works, until it has passed a test: when a client asks for a
+  file, the same file, or the first MiB of it, is also requested from the failed
+  source in the background. Such tests happen one at a time, and for each source at
+  growing intervals of up to 5 minutes, or an hour if clients fail despite them.
+- Without requests from clients, a source that is down is left alone. The first
+  ones after a quiet time may thus still fail, or get the old catalog, although
+  the source is back.
 - With the `offline` setting, no source is contacted at all.
 
 The catalog still lists all packages, as it cannot be changed. Installing one

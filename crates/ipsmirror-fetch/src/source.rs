@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use ips_types::WithCauses;
 use reqwest::{StatusCode, Url};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
-use tokio::time::{Instant, MissedTickBehavior, interval_at};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
+use tokio::time::{Instant, sleep};
 use tracing::{debug, info, warn};
 
 use crate::fetch::receive;
@@ -29,15 +29,20 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 /// to get new ones.
 const MAX_REFRESH_TRANSFER: Duration = Duration::from_secs(10);
 
-/// How long to avoid a source that failed. Doubles with each further failure, as
-/// a client may have to wait each time it is tried again.
+/// How long to leave a source alone that failed. Doubles with each further failure.
 const MIN_BACKOFF: Duration = Duration::from_secs(5);
-const MAX_BACKOFF: Duration = Duration::from_secs(3600);
+const MAX_BACKOFF: Duration = Duration::from_secs(300);
 
-/// How often to check whether a source that is down is back.
+/// The same for a source that passes tests, but then fails a client.
+const MAX_CLIENT_BACKOFF: Duration = Duration::from_secs(3600);
+
+/// How much of a file a source has to deliver to pass a test.
+pub(crate) const TEST_SIZE: u64 = 1024 * 1024;
+
+/// How long to wait between checks whether a source that is down is back.
 const PROBE_INTERVAL: Duration = Duration::from_secs(10);
 
-/// Until then, a source that is down is not used even if there is no other.
+/// The longest wait before the first probe of a source that is down.
 const MAX_PROBE_DELAY: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
@@ -79,6 +84,17 @@ pub(crate) struct Trial {
     due: Instant,
 }
 
+impl Trial {
+    /// Records that a request made only to test the source went well. Once the
+    /// trial ends, a client may try the source. The failure is only forgotten
+    /// when that has succeeded.
+    pub fn passed_test(&self) {
+        if let Some(failure) = &mut self.source.stats().failure {
+            failure.passed_test = true;
+        }
+    }
+}
+
 impl Drop for Trial {
     fn drop(&mut self) {
         self.source.stats().cancel_trial(Instant::now(), self.due);
@@ -96,6 +112,8 @@ pub(crate) struct Source {
     stats: Mutex<Stats>,
     /// While true, a [`probe`] is running, and requests skip this source.
     down: watch::Sender<bool>,
+    /// Lets the probe go ahead, so that there are none while nobody needs the source.
+    wanted: Arc<Notify>,
 }
 
 impl fmt::Debug for Source {
@@ -122,6 +140,7 @@ impl Source {
             background: Semaphore::new(1),
             stats: Mutex::new(Stats::new(Instant::now())),
             down: watch::Sender::new(false),
+            wanted: Arc::default(),
         })
     }
 
@@ -166,27 +185,39 @@ impl Source {
         *self.down.borrow()
     }
 
+    /// Whether a request can use this source now. If it is down, this has it
+    /// probed as soon as the wait since the last probe is over.
+    pub fn want(&self) -> bool {
+        let is_up = !self.is_down();
+        if !is_up {
+            self.wanted.notify_one();
+        }
+        is_up
+    }
+
     pub async fn goes_down(&self) {
         // Cannot fail, as `self` has the sender.
         let _ = self.down.subscribe().wait_for(|down| *down).await;
     }
 
-    /// Returns `None` if the source is down.
+    /// Returns `None` if the source is down, which is then probed.
     pub fn rank(&self, size: Size) -> Option<Rank> {
         let size = match size {
             Size::Exactly(size) => size,
             Size::AtMost(_) => TYPICAL_SIZE,
         };
-        (!self.is_down()).then(|| self.stats().rank(Instant::now(), size))
+        self.want().then(|| self.stats().rank(Instant::now(), size))
     }
 
-    /// To be called when the source was picked as [`Rank::Due`], before waiting
-    /// for a permit.
-    pub fn start_trial(self: &Arc<Self>) -> Trial {
-        Trial {
+    /// To be called when the source was picked as [`Rank::Due`] or
+    /// [`Rank::Recovering`], before waiting for a permit. Returns `None` if another
+    /// request was faster to start one.
+    pub fn start_trial(self: &Arc<Self>) -> Option<Trial> {
+        let due = self.stats().picked(Instant::now())?;
+        Some(Trial {
             source: self.clone(),
-            due: self.stats().picked(Instant::now()),
-        }
+            due,
+        })
     }
 
     /// Records that there was a response, whatever its status.
@@ -275,15 +306,19 @@ impl Source {
 
     /// A source may answer probes, but no other requests. To keep these from
     /// finding out about it again and again, probes only start after `delay`.
-    /// Once it is up, it still ranks behind working sources until it is due.
+    /// Once it is up, it still ranks behind working sources until it has passed a
+    /// test.
     fn mark_down(self: &Arc<Self>, delay: Duration, error: &(dyn std::error::Error + 'static)) {
         if !self.down.send_if_modified(|down| !replace(down, true)) {
             return self.log_failure(delay, error);
         }
         warn!(source = self.base, error = %WithCauses(error), "source is down");
+        // The request that failed wanted it.
+        self.wanted.notify_one();
         tokio::spawn(probe(
             Arc::downgrade(self),
             self.down.subscribe(),
+            self.wanted.clone(),
             self.http.clone(),
             delay.min(MAX_PROBE_DELAY),
         ));
@@ -299,6 +334,7 @@ impl Source {
 async fn probe(
     source: Weak<Source>,
     mut down: watch::Receiver<bool>,
+    wanted: Arc<Notify>,
     http: reqwest::Client,
     delay: Duration,
 ) {
@@ -306,13 +342,13 @@ async fn probe(
         return;
     };
     let answer = async {
-        let mut interval = interval_at(Instant::now() + delay, PROBE_INTERVAL);
-        interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        sleep(delay).await;
         loop {
-            interval.tick().await;
+            wanted.notified().await;
             if receive(&url, http.get(&url).send()).await.is_ok() {
                 break;
             }
+            sleep(PROBE_INTERVAL).await;
         }
     };
     tokio::select! {
@@ -330,10 +366,12 @@ async fn probe(
 /// Orders the sources for a request, best first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Rank {
-    /// New, recovered, or not measured for a while: due to be tried.
+    /// New, passed a test, or not measured for a while: due to be tried.
     Due,
     /// Expected time to get the file.
     Working(Duration),
+    /// Has failed, and is due for a test.
+    Recovering,
     Failing,
 }
 
@@ -359,6 +397,7 @@ struct Stats {
 struct Failure {
     at: Instant,
     backoff: Duration,
+    passed_test: bool,
 }
 
 impl Stats {
@@ -376,16 +415,16 @@ impl Stats {
     }
 
     fn rank(&self, now: Instant, size: u64) -> Rank {
-        let is_quick = self.expected_transfer(size) < MAX_REFRESH_TRANSFER;
-        if now >= self.due && is_quick {
-            Rank::Due
-        } else if self.failure.is_some() {
-            Rank::Failing
-        } else {
-            Rank::Working(self.expected(size).map_or(Duration::MAX, |expected| {
+        let is_due = |size| now >= self.due && self.expected_transfer(size) < MAX_REFRESH_TRANSFER;
+        match &self.failure {
+            Some(f) if !f.passed_test && is_due(size.min(TEST_SIZE)) => Rank::Recovering,
+            Some(f) if !f.passed_test => Rank::Failing,
+            _ if is_due(size) => Rank::Due,
+            Some(_) => Rank::Failing,
+            None => Rank::Working(self.expected(size).map_or(Duration::MAX, |expected| {
                 Duration::try_from_secs_f64(expected.as_secs_f64() * self.slowdown)
                     .unwrap_or(Duration::MAX)
-            }))
+            })),
         }
     }
 
@@ -400,17 +439,15 @@ impl Stats {
 
     /// A source that is due gets only one request to prove itself. The others
     /// go by what was known before until that has succeeded.
-    /// Returns when the next one gets its turn if nothing is heard of this one.
-    fn picked(&mut self, now: Instant) -> Instant {
-        if now >= self.due {
-            self.outdated = true;
-            self.due = now
-                + self
-                    .failure
-                    .as_ref()
-                    .map_or(REFRESH_INTERVAL, |failure| failure.backoff);
+    /// Returns when the next one gets its turn if nothing is heard of this one, or
+    /// `None` if the source is not due.
+    fn picked(&mut self, now: Instant) -> Option<Instant> {
+        if now < self.due {
+            return None;
         }
-        self.due
+        self.outdated = true;
+        self.due = now + REFRESH_INTERVAL;
+        Some(self.due)
     }
 
     /// Has no effect if there was a success or failure since, which both change
@@ -480,10 +517,21 @@ impl Stats {
     fn failed(&mut self, now: Instant, started: Instant) -> Duration {
         let (previous, backoff) = match &self.failure {
             Some(failure) if started <= failure.at => return failure.backoff,
-            Some(failure) => (failure.backoff, (failure.backoff * 2).min(MAX_BACKOFF)),
+            Some(failure) => {
+                let max = if failure.passed_test {
+                    MAX_CLIENT_BACKOFF
+                } else {
+                    MAX_BACKOFF.max(failure.backoff)
+                };
+                (failure.backoff, (failure.backoff * 2).min(max))
+            }
             None => (Duration::ZERO, MIN_BACKOFF),
         };
-        self.failure = Some(Failure { at: now, backoff });
+        self.failure = Some(Failure {
+            at: now,
+            backoff,
+            passed_test: false,
+        });
         self.due = now + backoff;
         previous
     }
@@ -626,11 +674,11 @@ mod tests {
         // Another request from the same time does not count.
         assert_eq!(stats.failed(now + MS, now - MS), MIN_BACKOFF);
 
-        for backoff in [5, 10, 20, 40, 80, 160, 320, 640, 1280, 2560, 3600, 3600] {
+        for backoff in [5, 10, 20, 40, 80, 160, 300, 300] {
             let backoff = Duration::from_secs(backoff);
             assert_eq!(stats.due, now + backoff);
             now = stats.due;
-            assert_eq!(stats.rank(now, 0), Rank::Due);
+            assert_eq!(stats.rank(now, 0), Rank::Recovering);
             stats.picked(now);
             assert_eq!(stats.rank(now, 0), Rank::Failing);
             assert_eq!(stats.failed(now, now), backoff);
@@ -641,17 +689,82 @@ mod tests {
     }
 
     #[test]
+    fn passing_a_test_does_not_shorten_the_backoff() {
+        let now = Instant::now();
+        let mut stats = Stats::new(now);
+        stats.failed(now, now);
+        let now = now + MIN_BACKOFF;
+        assert_eq!(stats.rank(now, 0), Rank::Recovering);
+        stats.failure.as_mut().unwrap().passed_test = true;
+        assert_eq!(stats.rank(now, 0), Rank::Due);
+
+        // A client got a wrong file, for example.
+        stats.failed(now, now);
+        assert_eq!(stats.rank(now + MIN_BACKOFF, 0), Rank::Failing);
+        assert_eq!(stats.rank(now + 2 * MIN_BACKOFF, 0), Rank::Recovering);
+    }
+
+    #[test]
+    fn failing_clients_despite_tests_is_worse() {
+        let mut now = Instant::now();
+        let mut stats = Stats::new(now);
+        stats.failed(now, now);
+        for _ in 0..12 {
+            now = stats.due;
+            stats.failure.as_mut().unwrap().passed_test = true;
+            stats.failed(now, now);
+        }
+        assert_eq!(stats.due, now + MAX_CLIENT_BACKOFF);
+        // Failing a test does not make up for it.
+        now = stats.due;
+        stats.failed(now, now);
+        assert_eq!(stats.due, now + MAX_CLIENT_BACKOFF);
+    }
+
+    #[test]
     fn cancelled_trials_do_not_undo_what_others_found_out() {
         let now = Instant::now();
         let mut stats = Stats::new(now);
-        let due = stats.picked(now);
+        let due = stats.picked(now).unwrap();
         stats.cancel_trial(now, due);
         assert_eq!(stats.rank(now, 0), Rank::Due);
 
-        let due = stats.picked(now);
+        let due = stats.picked(now).unwrap();
         stats.failed(now, now);
         stats.cancel_trial(now, due);
         assert_eq!(stats.rank(now, 0), Rank::Failing);
+
+        // Another trial may have begun if this one took very long.
+        let mut stats = Stats::new(now);
+        let due = stats.picked(now).unwrap();
+        stats.picked(due).unwrap();
+        stats.cancel_trial(due, due);
+        assert_eq!(stats.rank(due, 0), Rank::Working(Duration::MAX));
+    }
+
+    #[test]
+    fn only_one_of_two_simultaneous_requests_gets_the_trial() {
+        let config = SourceConfig {
+            url: "http://host".into(),
+            max_requests: NonZeroU16::MIN,
+        };
+        let source = Arc::new(Source::new(&config, false, &reqwest::Client::new()).unwrap());
+        source.failed(Instant::now(), &std::io::Error::other("failed"));
+        source.stats().due = Instant::now();
+
+        // Both choose the source before either starts a trial.
+        let rank = || source.rank(Size::Exactly(0)).unwrap();
+        assert_eq!([rank(), rank()], [Rank::Recovering; 2]);
+        let first = source.start_trial();
+        let second = source.start_trial();
+        assert!(first.is_some());
+        assert!(second.is_none());
+
+        drop(second);
+        assert_eq!(rank(), Rank::Failing);
+        drop(first);
+        assert_eq!(rank(), Rank::Recovering);
+        assert!(source.start_trial().is_some());
     }
 
     #[test]

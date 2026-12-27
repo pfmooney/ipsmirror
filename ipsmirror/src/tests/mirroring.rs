@@ -904,6 +904,45 @@ async fn outage() {
     assert_eq!(outcome, Outcome::complete(content));
 }
 
+/// Clients that only ask for the catalog, and admins, make no request to a source
+/// that is down. It still has to be noticed that the source is back.
+#[tokio::test]
+async fn catalog_checks_have_a_source_probed() {
+    let old = Site::new(&["a"], &[]);
+    let new = Site::new(&["a", "b"], &[]);
+    let repo: RepoName = REPO.parse().unwrap();
+    for by_admin in [false, true] {
+        let main = new.start_paused().await;
+        let (_state, server) = start("", Some(&old), &main.url, &[]).await;
+        let client = server.spawn_get(ATTRS).await;
+        until(|| requests(&main).len() == 1).await;
+        skip(10).await;
+        client.await.unwrap();
+        until(|| server.last_error().is_some()).await;
+
+        // The first probe times out, and no other follows by itself.
+        until(|| main.requests().len() == 2).await;
+        for _ in 0..5 {
+            skip(301).await;
+            settle().await;
+        }
+        assert_eq!(main.requests().len(), 2);
+
+        main.reply(100);
+        if by_admin {
+            let error = server.mirror.refresh(&repo).await.unwrap_err();
+            assert!(error.to_string().contains("is down"), "{error}");
+        } else {
+            let expected = Outcome::complete(&attrs(&old.base()));
+            assert_eq!(promptly(server.try_get(ATTRS)).await, expected);
+        }
+        until(|| main.requests().len() == 3).await;
+        settle().await;
+        let expected = Outcome::complete(&attrs(&new.base()));
+        assert_eq!(promptly(server.try_get(ATTRS)).await, expected);
+    }
+}
+
 #[tokio::test]
 async fn forced_refresh() {
     let site = Site::new(&["a"], &[]);

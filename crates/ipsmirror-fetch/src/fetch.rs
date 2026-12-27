@@ -10,11 +10,11 @@ use std::time::{Duration, SystemTime};
 use bytes::Bytes;
 use reqwest::header::{CONTENT_TYPE, HeaderValue, IF_MODIFIED_SINCE, LAST_MODIFIED};
 use reqwest::{StatusCode, Url};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, sleep, timeout};
 use tracing::debug;
 
-use crate::source::{Permit, Rank, Source, Trial};
+use crate::source::{Permit, Rank, Source, TEST_SIZE, Trial};
 use crate::{Error, Priority, Request, Size, SourceConfig};
 
 /// Short, as clients may have to wait this long to find out that a source is
@@ -26,6 +26,9 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The wait before asking the main source a second time.
 const RETRY_DELAY: Duration = Duration::from_millis(500);
+
+/// How long a source may take for the body to pass a test.
+const TEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Waits for a response or for more of its body.
 ///
@@ -50,6 +53,9 @@ pub(crate) async fn receive<T>(
 pub struct Client {
     http: reqwest::Client,
     slots: Arc<Semaphore>,
+    /// Has a single permit, as tests in the background could otherwise use up all
+    /// slots, and block clients.
+    tests: Arc<Semaphore>,
 }
 
 impl Client {
@@ -94,6 +100,7 @@ impl Client {
         Ok(Self {
             http,
             slots: Arc::new(Semaphore::new(max_requests.get().into())),
+            tests: Arc::new(Semaphore::new(1)),
         })
     }
 }
@@ -122,11 +129,16 @@ impl Upstream {
         })
     }
 
-    /// Whether the main source could not be reached. This is updated in the
-    /// background, so that there is no need to try. A source that was not used
-    /// yet is assumed to be up.
+    /// Whether the main source could not be reached when last tried. A source that
+    /// was not used yet is assumed to be up.
     pub fn is_main_down(&self) -> bool {
         self.main.is_down()
+    }
+
+    /// Whether a request can use the main source now. If it is down, this has it
+    /// probed in the background, as requests do.
+    pub fn want_main(&self) -> bool {
+        self.main.want()
     }
 
     /// Prepares a request.
@@ -207,19 +219,67 @@ impl Fetch {
 
     /// Takes the best source from those left. Also returns the trial if it is due
     /// for one, and whether this is the last resort.
+    ///
+    /// Sources that have failed are only used if no other is left. They are
+    /// tested in the background instead, one at a time, so that no client has to
+    /// wait. The others stay due, and are left to later requests.
     fn next_source(&mut self) -> Option<(Arc<Source>, Option<Trial>, bool)> {
         let ranks = self.untried.iter().map(|source| source.rank(self.size));
-        let best = ranks
+        let mut ranks: Vec<_> = ranks
             .zip(0..)
             .filter_map(|(rank, index)| Some((rank?, index)))
-            .min();
-        let Some((rank, index)) = best else {
+            .collect();
+        ranks.sort_unstable();
+        for (_, index) in ranks.iter().skip(1).filter(|r| r.0 == Rank::Recovering) {
+            let Ok(turn) = self.client.tests.clone().try_acquire_owned() else {
+                break;
+            };
+            let source = self.untried[*index].clone();
+            if let Some(trial) = source.start_trial() {
+                tokio::spawn(self.only_from(source.clone()).test(source, trial, turn));
+            }
+        }
+        let Some(&(rank, index)) = ranks.first() else {
             let source = self.last_resort.take_if(|source| !source.is_down())?;
             return Some((source, None, true));
         };
         let source = self.untried.remove(index);
-        let trial = (!self.is_search() && rank == Rank::Due).then(|| source.start_trial());
+        let trial = (!self.is_search() && matches!(rank, Rank::Due | Rank::Recovering))
+            .then(|| source.start_trial())
+            .flatten();
         Some((source, trial, false))
+    }
+
+    /// The same request in the background, to one source.
+    fn only_from(&self, source: Arc<Source>) -> Self {
+        Self {
+            client: self.client.clone(),
+            request: self.request.clone(),
+            priority: Priority::Background,
+            size: self.size,
+            untried: vec![source],
+            last_resort: None,
+        }
+    }
+
+    /// Tests the source that the trial is for. Errors are recorded where they
+    /// occur, except for a body that keeps arriving, but too slowly.
+    async fn test(mut self, source: Arc<Source>, trial: Trial, _turn: OwnedSemaphorePermit) {
+        let Ok(mut response) = self.next_response().await else {
+            return;
+        };
+        let body = async {
+            while response.received < TEST_SIZE && response.chunk().await?.is_some() {}
+            Ok::<_, Error>(())
+        };
+        match timeout(TEST_TIMEOUT, body).await {
+            Ok(Ok(())) => trial.passed_test(),
+            Ok(Err(_)) => {}
+            Err(_) => {
+                let url = response.url.clone();
+                source.failed(response.started, &Error::Timeout { url });
+            }
+        }
     }
 
     /// Searches can take long, and tell nothing about how files are served.

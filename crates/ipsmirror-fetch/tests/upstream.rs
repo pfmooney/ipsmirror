@@ -75,6 +75,11 @@ fn spawn_get(upstream: &Upstream, priority: Priority, query: impl ToString) {
     tokio::spawn(get(upstream.fetch(request, priority, MAX_SIZE)));
 }
 
+/// Gives tasks in the background the time to go on.
+async fn settle() {
+    sleep(Duration::from_millis(20)).await;
+}
+
 /// Waits until `count` returns `expected`, and checks that it stays there.
 async fn settles_at(expected: usize, count: impl Fn() -> usize) {
     let reached = async {
@@ -83,7 +88,7 @@ async fn settles_at(expected: usize, count: impl Fn() -> usize) {
         }
     };
     if timeout(Duration::from_secs(5), reached).await.is_ok() {
-        sleep(Duration::from_millis(20)).await;
+        settle().await;
     }
     assert_eq!(count(), expected);
 }
@@ -286,8 +291,10 @@ async fn refused_connections() {
 
     let server = FakeServer::listen(socket.listen(16).unwrap(), |_| Reply::ok("back"));
     server.reply(100);
+    settle().await;
     skip(10).await;
-    settles_at(0, || upstream.is_main_down().into()).await;
+    // One probe may have been for all requests so far, so there has to be another.
+    settles_at(0, || (!upstream.want_main()).into()).await;
     let body = get(fetch(&upstream, Request::CatalogAttrs)).await;
     assert_eq!(body.unwrap(), b"back");
 }
@@ -322,13 +329,22 @@ async fn source_that_never_answers() {
         assert!(matches!(error, Error::NoSource(_)));
         assert!(start.elapsed() < Duration::from_secs(1));
         assert_eq!(server.requests().len(), 2 + count);
-        // Each probe takes STALL_TIMEOUT (10s) to time out, then waits
-        // PROBE_INTERVAL (10s) under Delay tick behavior before probing again.
-        skip(20).await;
+        // Until the probe has timed out, and the next one may follow.
+        skip(10).await;
+        settle().await;
+        skip(10).await;
     }
+    // That one was wanted by the last request. No more follow without others.
+    settles_at(5, probes).await;
+    for _ in 0..10 {
+        skip(600).await;
+        settle().await;
+    }
+    assert_eq!(probes(), 5);
 
     server.reply(100);
-    skip(20).await;
+    assert!(upstream.is_main_down());
+    assert!(!upstream.want_main());
     settles_at(0, || upstream.is_main_down().into()).await;
     assert_eq!(get(fetch(&upstream, file())).await.unwrap(), b"back");
 }
@@ -781,32 +797,155 @@ async fn non_200_success_rejected_for_files_and_allowed_for_search() {
     assert_eq!(search.status(), 204);
 }
 
-/// Probes get an answer, but must not make clients wait for the mirror again.
 #[tokio::test]
-async fn mirror_that_only_answers_probes() {
-    let mirror = FakeServer::start(|path| match path {
-        "/repo/versions/0/" => Reply::ok(""),
-        _ => Reply::ok("too late").slow(11, 0),
+async fn failed_mirror_gets_one_test_at_a_time() {
+    let fails = Arc::new(AtomicBool::new(true));
+    let mirror_fails = fails.clone();
+    let mirror = FakeServer::start(move |_| match mirror_fails.load(Relaxed) {
+        true => Reply::status(500),
+        false => Reply::ok("mirror").stalled(),
     })
     .await;
     let main = FakeServer::start(|_| Reply::ok("main")).await;
     let upstream = unlimited(&main, &[&mirror]);
-    // The first request, and the first probe.
+    assert_eq!(get(fetch(&upstream, file())).await.unwrap(), b"main");
+    fails.store(false, Relaxed);
+    skip(5).await;
+
+    // Many clients at once cause a single test.
+    for _ in 0..20 {
+        assert_eq!(get(fetch(&upstream, file())).await.unwrap(), b"main");
+    }
+    settles_at(2, || mirror.requests().len()).await;
+}
+
+/// It never stalls, but must neither pass nor occupy a permit for long.
+#[tokio::test]
+async fn failed_mirror_that_trickles() {
+    let fails = AtomicBool::new(true);
+    let mirror = FakeServer::start_paused(move |_| match fails.swap(false, Relaxed) {
+        true => Reply::status(500),
+        false => Reply::ok("trickles").slow(0, 0),
+    })
+    .await;
+    let main = FakeServer::start(|_| Reply::ok("main")).await;
+    let upstream = unlimited(&main, &[&mirror]);
+    mirror.reply(1);
+    assert_eq!(get(fetch(&upstream, file())).await.unwrap(), b"main");
+
+    skip(5).await;
     assert_eq!(get(fetch(&upstream, file())).await.unwrap(), b"main");
     settles_at(2, || mirror.requests().len()).await;
-    for _ in 0..3 {
-        assert_eq!(get(fetch(&upstream, file())).await.unwrap(), b"main");
+    // The headers, and the quarters of the body.
+    mirror.reply(1);
+    for _ in 0..4 {
+        sleep(Duration::from_millis(20)).await;
+        skip(9).await;
+        mirror.reply(1);
     }
-    settles_at(2, || mirror.requests().len()).await;
+    settle().await;
 
-    // It is tried again less and less often.
-    let files = || {
-        let is_file = |head: &String| head.starts_with("get /repo/file/");
+    // It has failed the test, and is thus left alone for longer.
+    assert_eq!(get(fetch(&upstream, file())).await.unwrap(), b"main");
+    settles_at(2, || mirror.requests().len()).await;
+    skip(10).await;
+    let body = timeout(Duration::from_secs(5), get(fetch(&upstream, file()))).await;
+    assert_eq!(
+        body.expect("must not wait for the mirror").unwrap(),
+        b"main"
+    );
+    settles_at(3, || mirror.requests().len()).await;
+}
+
+/// Tests must not use up the total limit, as clients would have to wait for them.
+#[tokio::test]
+async fn failed_mirrors_are_tested_one_at_a_time() {
+    let start_mirror = || {
+        let fails = AtomicBool::new(true);
+        FakeServer::start_paused(move |_| match fails.swap(false, Relaxed) {
+            true => Reply::status(500),
+            false => Reply::ok("trickles").slow(0, 0),
+        })
+    };
+    let (a, b) = (start_mirror().await, start_mirror().await);
+    let main = FakeServer::start(|_| Reply::ok("main")).await;
+    let upstream = upstream(&client(2), 1, &main.url, &[&a, &b]);
+    let tests = || a.requests().len() + b.requests().len() - 2;
+    a.reply(1);
+    b.reply(1);
+    assert_eq!(get(fetch(&upstream, file())).await.unwrap(), b"main");
+
+    skip(5).await;
+    assert_eq!(get(fetch(&upstream, file())).await.unwrap(), b"main");
+    // The headers, and a quarter of the body.
+    a.reply(2);
+    b.reply(2);
+    settle().await;
+    let other = Request::File("b".repeat(40).parse().unwrap());
+    let body = timeout(Duration::from_secs(5), get(fetch(&upstream, other))).await;
+    assert_eq!(body.expect("must not wait for tests").unwrap(), b"main");
+    settles_at(1, tests).await;
+
+    // The other one gets its turn after that.
+    a.reply(100);
+    b.reply(100);
+    let both_tested = async {
+        while a.requests().len() < 2 || b.requests().len() < 2 {
+            get(fetch(&upstream, file())).await.unwrap();
+            settle().await;
+        }
+    };
+    timeout(Duration::from_secs(5), both_tested).await.unwrap();
+}
+
+/// A mirror that answers probes, but no other requests, makes a client wait once.
+/// Then it is only tested in the background, until it works again.
+#[tokio::test]
+async fn failed_mirror_is_tested_in_the_background() {
+    let works = Arc::new(AtomicBool::new(false));
+    let mirror_works = works.clone();
+    let mirror = FakeServer::start(move |path| match path {
+        "/repo/versions/0/" => Reply::ok(""),
+        _ if mirror_works.load(Relaxed) => Reply::ok("mirror"),
+        _ => Reply::ok("mirror").stalled(),
+    })
+    .await;
+    let main = FakeServer::start(|_| Reply::ok("main")).await;
+    let upstream = unlimited(&main, &[&mirror]);
+    let tests = || {
+        let is_file = |head: &String| head.contains("/repo/file/");
         mirror.requests().into_iter().filter(is_file).count()
     };
+    let client = async || {
+        let body = timeout(Duration::from_secs(5), get(fetch(&upstream, file()))).await;
+        // Lets a test in the background begin.
+        sleep(Duration::from_millis(10)).await;
+        body.expect("must not wait for the mirror").unwrap()
+    };
+
+    let first = tokio::spawn(get(fetch(&upstream, file())));
+    settles_at(1, tests).await;
+    skip(10).await;
+    assert_eq!(first.await.unwrap().unwrap(), b"main");
+
+    // Nothing happens without clients.
+    skip(3600).await;
+    settles_at(1, tests).await;
     for _ in 0..60 {
+        assert_eq!(client().await, b"main");
         skip(60).await;
-        assert_eq!(get(fetch(&upstream, file())).await.unwrap(), b"main");
     }
-    assert!((2..=10).contains(&files()), "{}", files());
+    assert!((8..=20).contains(&tests()), "{}", tests());
+
+    works.store(true, Relaxed);
+    skip(300).await;
+    // The probe has to succeed first if the source is down.
+    let mut bodies = Vec::new();
+    for _ in 0..10 {
+        bodies.push(client().await);
+        skip(60).await;
+    }
+    assert_eq!(bodies[0], b"main");
+    // Not always, as both are about equally fast.
+    assert!(bodies.contains(&b"mirror".to_vec()));
 }
