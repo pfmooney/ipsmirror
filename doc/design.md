@@ -11,6 +11,8 @@ metadata operations reach it instead of the upstream repository.
 - Routes are `/repo/{repo name}/{endpoint}`. Repo names may span several path
   segments, so one catch-all route feeds our own path parser, which works on
   the raw path to keep percent-encoded package names intact.
+- Clients may insert the publisher before the operation, as in
+  `/repo/{repo name}/{publisher}/catalog/1/...`. Both forms are accepted.
 - Served endpoints: `versions/0`, `publisher/0` and `/1`, `catalog/1`,
   `manifest/0` and `/1`, `file/0` and `/1`, `status/0`. `search` is passed
   through to the main source. Publishing is not supported.
@@ -28,6 +30,8 @@ metadata operations reach it instead of the upstream repository.
 - **Catalog commit**: download to a temporary location, verify every part, then
   switch to the new snapshot in one step. Catalogs are signed, so they are
   served byte-for-byte.
+- The upstream `Last-Modified` of metadata is stored and passed on, as clients
+  use it for conditional requests.
 - **Manifests** are fetched eagerly in the background after a catalog change,
   with bounded concurrency. One requested by a client jumps the queue. They are
   stored on disk and parsed into SQLite.
@@ -38,6 +42,16 @@ metadata operations reach it instead of the upstream repository.
   `aabbcc...` is stored at `aa/bb/aabbcc...`. The depth is not configurable.
   The store records a layout version, and the server refuses to open a layout
   it does not know.
+- Files are stored and served exactly as received. Repositories normally send
+  them gzip-compressed, so the store benefits from that. We never compress a
+  file ourselves: one that arrives uncompressed is kept that way.
+- Received bytes must match the compressed hashes in the manifest, if it has any,
+  as clients reject anything else; otherwise the source counts as having failed.
+  Without compressed hashes, the uncompressed ones are checked, against the file
+  as received or after decompressing it.
+- All hashes a manifest lists for those bytes are checked, SHA-2 as well as
+  SHA-1. A server-wide setting, on by default, controls the SHA-2 checks. When
+  off, they are skipped wherever a SHA-1 hash covers the same bytes.
 - Commit sequence: write to temp, verify, fsync, rename. Leftover temporary
   files are removed at startup.
 - Files are named by the hash of their *uncompressed* content, but clients
@@ -46,6 +60,12 @@ metadata operations reach it instead of the upstream repository.
 
 ## Disk and database consistency
 
+- Exclusion is done in the application, with mutexes and the database. File
+  locks such as `flock` are not used.
+- A mutex protects the data inside it; there is no `Mutex<()>`. Work that has to
+  exclude other work on the same file or repo is tracked as explicit state, with
+  a condition variable to wait on. Unrelated work does not wait, and waiting can
+  be given a way to bail out.
 - A file is added before its database row, and a row is removed before its file.
   A crash can leave an orphan file, but not a row pointing at nothing.
 - If a file is missing or the wrong size when requested, its row is dropped and
@@ -59,6 +79,13 @@ metadata operations reach it instead of the upstream repository.
 Tracks latency, throughput and errors per source. Picks the best mirror, retries
 on others, then falls back to the main source. Duplicate requests are combined,
 and content is streamed to the client while it is stored.
+
+- The number of parallel requests is configurable, both per source and in total.
+  Requests that clients wait for go ahead of background fetches.
+- Requests to a source share connections: multiplexed over HTTP/2 where the
+  source supports it, otherwise over a pool of reused HTTP/1.1 connections.
+  HTTP/1.1 pipelining is not used. The HTTP library does not support it, and one
+  slow response would hold up all those behind it.
 
 ## Admin interface
 
@@ -75,6 +102,11 @@ or repo, with a dry-run mode. Files still used by another repo are kept.
   considered, but it binds TCP only, logs via slog, and its main strength
   (typed JSON with OpenAPI) applies only to the admin side.
 - tokio, reqwest with rustls, rusqlite with bundled SQLite, TOML configuration.
+- Tokio's mutexes (`tokio::sync::Mutex`, and `RwLock` likewise) are not to be
+  used. Their guards can be held across an await, where a cancelled future
+  releases the lock with the protected state half-changed, and one that is not
+  being polled keeps it locked. Use `std::sync::Mutex` for short sections
+  without awaits, and channels or a task owning the state for anything longer.
 - Must run on Linux and illumos, so only portable POSIX functionality is used.
 
 ## Crates
