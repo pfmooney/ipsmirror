@@ -81,6 +81,19 @@ pub struct Sources {
     pub mirrors: BTreeSet<String>,
 }
 
+/// A repository as it was when it was looked up.
+///
+/// What was fetched from its sources can only be stored while it still has
+/// them, and was not removed. Otherwise, this fails with
+/// [`Error::RepoChanged`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Repo {
+    pub name: RepoName,
+    pub sources: Sources,
+    /// ID and revision. Neither is ever reused, and later ones are greater.
+    pub version: (i64, i64),
+}
+
 /// Repositories and their catalogs
 impl Database {
     /// Fails with [`Error::RepoExists`] if there already is one of this name.
@@ -102,7 +115,7 @@ impl Database {
         self.durable_transaction(|tx| {
             let id = repo_id(tx, repo)?;
             tx.execute(
-                "UPDATE repo SET url = ? WHERE id = ?",
+                "UPDATE repo SET url = ?, revision = revision + 1 WHERE id = ?",
                 params![sources.main, id],
             )?;
             tx.execute("DELETE FROM mirror WHERE repo_id = ?", [id])?;
@@ -130,6 +143,27 @@ impl Database {
         Ok(repos)
     }
 
+    pub fn repo(&self, name: &RepoName) -> Result<Repo> {
+        let conn = self.lock();
+        let (version, main) = conn
+            .prepare_cached("SELECT id, revision, url FROM repo WHERE name = ?")?
+            .query_row([name.as_str()], |row| {
+                Ok(((row.get(0)?, row.get(1)?), row.get(2)?))
+            })
+            .optional()?
+            .ok_or_else(|| Error::UnknownRepo(name.clone()))?;
+        let mut query = conn.prepare_cached("SELECT url FROM mirror WHERE repo_id = ?")?;
+        let mirrors = query.query_map([version.0], |row| row.get(0))?;
+        Ok(Repo {
+            name: name.clone(),
+            sources: Sources {
+                main,
+                mirrors: mirrors.collect::<Result<_, _>>()?,
+            },
+            version,
+        })
+    }
+
     /// The publishers of the packages in the current catalog.
     pub fn publishers(&self, repo: &RepoName) -> Result<Vec<String>> {
         let conn = self.lock();
@@ -140,8 +174,8 @@ impl Database {
         Ok(publishers.collect::<Result<_, _>>()?)
     }
 
-    pub(crate) fn check_repo(&self, repo: &RepoName) -> Result<()> {
-        repo_id(&self.lock(), repo).map(|_| ())
+    pub(crate) fn check_repo(&self, repo: &Repo) -> Result<()> {
+        current_id(&self.lock(), repo).map(|_| ())
     }
 
     pub(crate) fn delete_repo(&self, repo: &RepoName) -> Result<()> {
@@ -172,13 +206,14 @@ impl Database {
 
     pub(crate) fn replace_catalog(
         &self,
-        repo: &RepoName,
+        repo: &Repo,
         number: i64,
         files: &BTreeMap<&str, &Document>,
         packages: &[Package],
     ) -> Result<()> {
         self.durable_transaction(|tx| {
-            let repo_id = clear_catalog(tx, repo)?;
+            let repo_id = current_id(tx, repo)?;
+            clear_catalog(tx, repo_id)?;
             tx.execute(
                 "UPDATE repo SET catalog = ? WHERE id = ?",
                 [number, repo_id],
@@ -204,7 +239,7 @@ impl Database {
     }
 
     pub(crate) fn clear_catalog(&self, repo: &RepoName) -> Result<()> {
-        self.durable_transaction(|tx| clear_catalog(tx, repo).map(|_| ()))
+        self.durable_transaction(|tx| clear_catalog(tx, repo_id(tx, repo)?))
     }
 }
 
@@ -246,6 +281,14 @@ fn repo_id(conn: &Connection, repo: &RepoName) -> Result<i64> {
         .ok_or_else(|| Error::UnknownRepo(repo.clone()))
 }
 
+/// Fails unless the repository still is what it was.
+fn current_id(conn: &Connection, repo: &Repo) -> Result<i64> {
+    conn.prepare_cached("SELECT id FROM repo WHERE id = ? AND revision = ?")?
+        .query_row(repo.version, |row| row.get(0))
+        .optional()?
+        .ok_or_else(|| Error::RepoChanged(repo.name.clone()))
+}
+
 fn insert_mirrors(tx: &Transaction, repo_id: i64, sources: &Sources) -> Result<()> {
     let mut insert = tx.prepare_cached("INSERT INTO mirror VALUES (?, ?)")?;
     for url in &sources.mirrors {
@@ -254,13 +297,11 @@ fn insert_mirrors(tx: &Transaction, repo_id: i64, sources: &Sources) -> Result<(
     Ok(())
 }
 
-/// Returns the ID of the repository.
-fn clear_catalog(tx: &Transaction, repo: &RepoName) -> Result<i64> {
-    let id = repo_id(tx, repo)?;
+fn clear_catalog(tx: &Transaction, id: i64) -> Result<()> {
     tx.execute("UPDATE repo SET catalog = NULL WHERE id = ?", [id])?;
     tx.execute("DELETE FROM catalog_file WHERE repo_id = ?", [id])?;
     tx.execute("DELETE FROM catalog_package WHERE repo_id = ?", [id])?;
-    Ok(id)
+    Ok(())
 }
 
 fn conversion_error(error: impl std::error::Error + Send + Sync + 'static) -> rusqlite::Error {

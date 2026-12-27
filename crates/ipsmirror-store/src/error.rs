@@ -29,6 +29,9 @@ pub enum Error {
     UnknownSchema(i64),
     #[error("unknown repository {0}")]
     UnknownRepo(RepoName),
+    /// What was to be stored came from sources that no longer count.
+    #[error("repository {0} was removed or changed meanwhile")]
+    RepoChanged(RepoName),
     #[error("repository {0} already exists")]
     RepoExists(RepoName),
     /// No stored manifest of the repository has a usable hash for the file.

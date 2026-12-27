@@ -122,8 +122,16 @@ fn package(fmri: &str, manifest: &[u8]) -> Package {
 fn put_package(store: &Store, repo: &RepoName, fmri: &str, payloads: &[Payload]) {
     let manifest = manifest(fmri, payloads);
     store
-        .put_manifest(repo, &package(fmri, &manifest), document(&manifest))
+        .put_manifest(
+            &current(store, repo),
+            &package(fmri, &manifest),
+            document(&manifest),
+        )
         .unwrap();
+}
+
+fn current(store: &Store, repo: &RepoName) -> Repo {
+    store.db().repo(repo).unwrap()
 }
 
 fn sources(main: &str, mirrors: &[&str]) -> Sources {
@@ -186,7 +194,8 @@ impl Catalog {
 
     fn put(&self, store: &Store, repo: &RepoName) -> Result<()> {
         let name: CatalogFile = "catalog.base.C".parse().unwrap();
-        store.put_catalog(repo, document(&self.attrs), [(name, document(&self.base))])
+        let repo = store.db().repo(repo)?;
+        store.put_catalog(&repo, document(&self.attrs), [(name, document(&self.base))])
     }
 }
 

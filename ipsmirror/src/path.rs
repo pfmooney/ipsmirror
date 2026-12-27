@@ -14,6 +14,7 @@ pub const VERSIONS: &str = concat!(
     "file 0 1\n",
     "manifest 0 1\n",
     "publisher 0 1\n",
+    "search 1\n",
     "status 0\n",
     "versions 0\n",
 );
@@ -36,6 +37,8 @@ pub enum Endpoint {
     /// Has a version, and the publisher from the path.
     Manifest(Fmri),
     File(ContentHash),
+    /// The path below `search/`, percent-encoded.
+    Search(String),
 }
 
 impl Target {
@@ -85,6 +88,7 @@ impl Endpoint {
                 Self::Manifest(Fmri::new(publisher, fmri.stem(), Some(version)).ok()?)
             }
             ("file", "0" | "1", hash) => Self::File(hash.parse().ok()?),
+            ("search", "1", query) => Self::Search(format!("1/{query}")),
             _ => return None,
         })
     }

@@ -2,9 +2,11 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+use std::rc::Rc;
 use std::thread;
 use std::time::SystemTime;
 
+use super::crash::at_next_point;
 use super::*;
 
 const A1: &str = "pkg://pub/a@1,5.11:20260101T000000Z";
@@ -126,7 +128,7 @@ fn rejects_invalid_catalogs() {
         let base = document(&good.base);
         let files = files.iter().map(|name| (name.parse().unwrap(), base));
         store
-            .put_catalog(&repo, document(&good.attrs), files)
+            .put_catalog(&current(&store, &repo), document(&good.attrs), files)
             .unwrap_err()
     };
     assert!(matches!(
@@ -183,7 +185,9 @@ fn manifest_life_cycle() {
     assert_eq!(listed.as_ref(), Some(&old));
     assert!(find().is_none());
 
-    store.put_manifest(&repo, &old, document(&text)).unwrap();
+    store
+        .put_manifest(&current(&store, &repo), &old, document(&text))
+        .unwrap();
     assert!(missing().is_empty());
     let found = find().unwrap();
     assert_eq!(modified(&found), document(b"").last_modified);
@@ -198,7 +202,7 @@ fn manifest_life_cycle() {
     assert_eq!(missing(), std::slice::from_ref(&new));
     assert!(find().is_none());
     store
-        .put_manifest(&repo, &new, document(&new_text))
+        .put_manifest(&current(&store, &repo), &new, document(&new_text))
         .unwrap();
     assert_eq!(read(find().unwrap()), new_text);
 
@@ -222,10 +226,12 @@ fn rejects_wrong_manifests() {
         manifest_digest: None,
         ..package(fmri, b"")
     };
-    let put = |package, text| match store.put_manifest(&repo, &package, document(text)) {
-        Err(Error::Rejected(rejection)) => rejection,
-        result => panic!("{result:?}"),
-    };
+    let put =
+        |package, text| match store.put_manifest(&current(&store, &repo), &package, document(text))
+        {
+            Err(Error::Rejected(rejection)) => rejection,
+            result => panic!("{result:?}"),
+        };
     assert!(matches!(put(package(A1, &text), b"x"), Rejection::Mismatch));
     assert!(matches!(
         put(package(A1, b"\xff"), b"\xff"),
@@ -238,7 +244,7 @@ fn rejects_wrong_manifests() {
     assert!(matches!(put(unlisted(A2), &text), Rejection::WrongPackage));
     assert!(matches!(put(unlisted(A1), b""), Rejection::WrongPackage));
     store
-        .put_manifest(&repo, &unlisted(A1), document(&text))
+        .put_manifest(&current(&store, &repo), &unlisted(A1), document(&text))
         .unwrap();
 }
 
@@ -285,7 +291,11 @@ fn invalid_payloads_are_left_out() {
     let mut text = manifest(A1, &[good.clone(), huge.clone(), contradictory.clone()]);
     text.extend(b"file nohash path=x\n");
     store
-        .put_manifest(&repo, &package(A1, &text), document(&text))
+        .put_manifest(
+            &current(&store, &repo),
+            &package(A1, &text),
+            document(&text),
+        )
         .unwrap();
     let count = |payload: Payload| {
         let found = store.db().requirements(&repo, &payload.name);
@@ -473,14 +483,95 @@ fn removal() {
     check_invariants(&store);
 }
 
+/// What was fetched from former sources must not be stored any more, even if
+/// they change while that is in progress.
+#[test]
+fn outdated_repos() {
+    let (_dir, store, name) = open_with_repo();
+    let store = Rc::new(store);
+    let text = manifest(A1, &[]);
+    let package = package(A1, &text);
+    let catalog = Catalog::new(std::slice::from_ref(&package));
+    let part = "catalog.base.C".parse::<CatalogFile>().unwrap();
+    let put_catalog = |repo: &Repo| {
+        let part = (part.clone(), document(&catalog.base));
+        store.put_catalog(repo, document(&catalog.attrs), [part])
+    };
+    let put_manifest = |repo: &Repo| store.put_manifest(repo, &package, document(&text));
+    // Changes the sources at one of the points before the final commit.
+    let change_at_point = |index| {
+        let (store, name) = (store.clone(), name.clone());
+        let mut action: Box<dyn FnOnce()> = Box::new(move || {
+            let sources = sources("http://new", &[]);
+            store.db().set_sources(&name, &sources).unwrap();
+        });
+        for _ in 0..index {
+            action = Box::new(|| at_next_point(action));
+        }
+        at_next_point(action);
+    };
+    let check = |result| {
+        assert!(matches!(result, Err(Error::RepoChanged(_))), "{result:?}");
+        assert!(attrs(&store, &name).is_none());
+        assert_eq!(manifest_rows(&store), []);
+        assert_eq!(store.disk().manifests().unwrap().count(), 0);
+        check_invariants(&store);
+    };
+
+    let mut repos = vec![current(&store, &name)];
+    for index in 0..4 {
+        for put in [&put_catalog as &dyn Fn(&Repo) -> Result<()>, &put_manifest] {
+            change_at_point(index);
+            check(put(&repos[0]));
+            repos.insert(0, current(&store, &name));
+            assert!(repos[0].version > repos[1].version);
+        }
+    }
+    assert_eq!(repos[0].sources, sources("http://new", &[]));
+
+    store.remove_repo(&name).unwrap();
+    let new = current(&store, &add_empty_repo(&store, name.as_str()));
+    assert!(new.version > repos[0].version);
+    for repo in repos {
+        check(put_catalog(&repo));
+        check(put_manifest(&repo));
+        check(store.db().record_refresh(&repo, Ok(())));
+    }
+    let state = store.db().refresh_state(&name).unwrap();
+    assert_eq!(state, RefreshState::default());
+    put_catalog(&new).unwrap();
+}
+
+/// Otherwise, the files it lists would be unknown for a moment.
+#[test]
+fn same_manifest_again() {
+    let (_dir, store, repo) = open_with_repo();
+    let id = || {
+        let row = store.db().manifest(&repo, &A1.parse().unwrap());
+        row.unwrap().unwrap().id
+    };
+    put_package(&store, &repo, A1, &[]);
+    let first = id();
+    put_package(&store, &repo, A1, &[]);
+    assert_eq!(id(), first);
+    put_package(&store, &repo, A1, &[payload(b"x", b"x")]);
+    assert_ne!(id(), first);
+}
+
 #[test]
 fn refresh_state() {
     let (_dir, store, repo) = open_with_repo();
     let state = || store.db().refresh_state(&repo).unwrap();
     assert_eq!(state(), RefreshState::default());
-    store.db().record_refresh(&repo, Err("timeout")).unwrap();
+    store
+        .db()
+        .record_refresh(&current(&store, &repo), Err("timeout"))
+        .unwrap();
     assert!(state().last_check.is_some() && state().last_success.is_none());
     assert_eq!(state().last_error.as_deref(), Some("timeout"));
-    store.db().record_refresh(&repo, Ok(())).unwrap();
+    store
+        .db()
+        .record_refresh(&current(&store, &repo), Ok(()))
+        .unwrap();
     assert!(state().last_success.is_some() && state().last_error.is_none());
 }

@@ -15,25 +15,30 @@ use axum::extract::{ConnectInfo, Request, State};
 use axum::http::header::{
     CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, IF_MODIFIED_SINCE, LAST_MODIFIED,
 };
-use axum::http::{HeaderMap, StatusCode, Uri};
+use axum::http::{HeaderMap, StatusCode, Uri, Version};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::serve::ListenerExt;
 use futures_util::TryStreamExt;
+use ipsmirror_fetch::Error as FetchError;
 use ipsmirror_store::{Error, Store};
 use serde_json::{Map, json};
 use socket2::{SockRef, TcpKeepalive};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
+use tokio::task::spawn_blocking;
 use tokio_util::io::ReaderStream;
 
+use crate::download::Attempt;
+use crate::mirror::{ATTRS, Item, LiveRepo, Mirror, Progress};
 use crate::path::{Endpoint, Target, VERSIONS};
 
 /// How long requests can take to finish after a shutdown was requested.
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
 const TEXT: &str = "text/plain; charset=utf-8";
+const FILE: &str = "application/data";
 /// For what stays the same as long as it exists.
 const IMMUTABLE: &str = "must-revalidate, no-transform, max-age=31536000";
 /// For everything else. Caches may store it, but have to ask each time.
@@ -42,14 +47,14 @@ const CHANGING: &str = "no-cache, no-transform";
 /// Serves the repositories in the store to clients until `shutdown` completes,
 /// and then lets requests finish for a limited time.
 pub async fn run(
-    store: Arc<Store>,
+    mirror: Arc<Mirror>,
     listener: TcpListener,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) {
     let router = Router::new()
         .route("/repo/{*path}", get(serve))
         .layer(middleware::from_fn(log_request))
-        .with_state(store);
+        .with_state(mirror);
     // Connections to clients that vanished would otherwise stay open forever.
     let keepalive = TcpKeepalive::new().with_time(Duration::from_secs(60));
     let listener = listener.tap_io(move |connection| {
@@ -96,12 +101,14 @@ async fn log_request(
     response
 }
 
-async fn serve(State(store): State<Arc<Store>>, uri: Uri, headers: HeaderMap) -> Response {
-    let requested = uri.clone();
-    let answer = tokio::task::spawn_blocking(move || answer(&store, &requested, &headers)).await;
-    match answer.context("request failed").flatten() {
-        Ok(Some(response)) => response,
-        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+async fn serve(
+    State(mirror): State<Arc<Mirror>>,
+    uri: Uri,
+    version: Version,
+    headers: HeaderMap,
+) -> Response {
+    match respond(&mirror, &uri, version, &headers).await {
+        Ok(response) => response,
         // The repository was removed meanwhile.
         Err(error) if matches!(error.downcast_ref(), Some(Error::UnknownRepo(_))) => {
             StatusCode::NOT_FOUND.into_response()
@@ -114,26 +121,167 @@ async fn serve(State(store): State<Arc<Store>>, uri: Uri, headers: HeaderMap) ->
     }
 }
 
-/// Answers from the local state. Returns `None` for what is not there.
-fn answer(store: &Store, uri: &Uri, headers: &HeaderMap) -> anyhow::Result<Option<Response>> {
+/// Answers from the local state as far as possible, and otherwise gets what is
+/// missing first.
+async fn respond(
+    mirror: &Arc<Mirror>,
+    uri: &Uri,
+    version: Version,
+    headers: &HeaderMap,
+) -> anyhow::Result<Response> {
+    let look_up = async |refreshed| {
+        let (mirror, uri, headers) = (mirror.clone(), uri.clone(), headers.clone());
+        let answer = spawn_blocking(move || answer(&mirror, &uri, &headers, refreshed));
+        answer.await.context("request failed").flatten()
+    };
+    let mut answer = look_up(false).await?;
+    if let Answer::AfterRefresh(repo) = answer {
+        repo.refresh_if_due().await;
+        answer = look_up(true).await?;
+    }
+    let status = match answer {
+        Answer::Ready(response) => return Ok(response),
+        Answer::NotFound => StatusCode::NOT_FOUND,
+        Answer::AfterRefresh(_) => StatusCode::SERVICE_UNAVAILABLE,
+        Answer::Search(repo, query) => return Ok(search(&repo, query).await),
+        Answer::Fetch(repo, item) => {
+            let mut progress = repo.fetch(item);
+            let progress = progress.wait_for(|progress| match progress {
+                Progress::Waiting => false,
+                // Such clients cannot tell an aborted response from a complete
+                // one without the header that `incoming` sends for known sizes.
+                Progress::Receiving(attempt) => {
+                    attempt.size > Some(0) || version > Version::HTTP_10
+                }
+                _ => true,
+            });
+            // Waiting only fails if the task has panicked.
+            let progress = progress.await.map(|progress| progress.clone());
+            match progress.unwrap_or(Progress::Failed) {
+                Progress::Receiving(attempt) => return Ok(incoming(attempt)),
+                Progress::Stored => match look_up(true).await? {
+                    Answer::Ready(response) => return Ok(response),
+                    _ => StatusCode::SERVICE_UNAVAILABLE,
+                },
+                Progress::Refused => StatusCode::NOT_FOUND,
+                Progress::Waiting | Progress::Failed => StatusCode::SERVICE_UNAVAILABLE,
+            }
+        }
+    };
+    Ok(status.into_response())
+}
+
+/// What the local state says about a request.
+enum Answer {
+    Ready(Response),
+    NotFound,
+    /// The catalog is needed, but may be outdated, or there is none.
+    AfterRefresh(Arc<LiveRepo>),
+    Fetch(Arc<LiveRepo>, Item),
+    Search(Arc<LiveRepo>, String),
+}
+
+fn answer(
+    mirror: &Mirror,
+    uri: &Uri,
+    headers: &HeaderMap,
+    refreshed: bool,
+) -> anyhow::Result<Answer> {
+    let store = mirror.store();
     let repos = store.db().repos()?;
     let Some(target) = Target::parse(uri.path(), repos.keys()) else {
-        return Ok(None);
+        return Ok(Answer::NotFound);
     };
     let repo = &target.repo;
+    let live = || mirror.live(repo);
+    let without_catalog = || {
+        Ok(match store.find_catalog_file(repo, ATTRS)? {
+            Some(_) => Answer::NotFound,
+            None => Answer::AfterRefresh(live()?),
+        })
+    };
     let (file, content_type, cache_control) = match &target.endpoint {
-        Endpoint::Versions => return Ok(Some(generated(TEXT, VERSIONS))),
+        Endpoint::Versions => return Ok(Answer::Ready(generated(TEXT, VERSIONS))),
         Endpoint::Publisher => {
             let publishers = publishers(store, &target)?;
-            return Ok((!publishers.is_empty()).then(|| publisher_info(&publishers)));
+            if publishers.is_empty() {
+                return without_catalog();
+            }
+            return Ok(Answer::Ready(publisher_info(&publishers)));
         }
-        Endpoint::Status => return Ok(Some(status(&publishers(store, &target)?))),
-        Endpoint::Catalog(name) => (store.find_catalog_file(repo, name)?, TEXT, CHANGING),
-        Endpoint::Manifest(fmri) => (store.find_manifest(repo, fmri)?, TEXT, IMMUTABLE),
-        Endpoint::File(name) => (store.find_file(repo, name)?, "application/data", IMMUTABLE),
+        Endpoint::Status => {
+            return Ok(Answer::Ready(status(&publishers(store, &target)?)));
+        }
+        Endpoint::Catalog(name) => {
+            if name == ATTRS && !refreshed {
+                return Ok(Answer::AfterRefresh(live()?));
+            }
+            let Some(file) = store.find_catalog_file(repo, name)? else {
+                return without_catalog();
+            };
+            // An empty catalog does not tell whose it is.
+            let publishers = store.db().publishers(repo)?;
+            if let Some(requested) = &target.publisher
+                && !publishers.is_empty()
+                && !publishers.contains(requested)
+            {
+                return Ok(Answer::NotFound);
+            }
+            (file, TEXT, CHANGING)
+        }
+        Endpoint::Manifest(fmri) => {
+            if let Some(file) = store.find_manifest(repo, fmri)? {
+                (file, TEXT, IMMUTABLE)
+            } else if let Some(package) = store.db().catalog_package(repo, fmri)? {
+                return Ok(Answer::Fetch(live()?, Item::Manifest(package)));
+            } else {
+                return without_catalog();
+            }
+        }
+        Endpoint::File(name) => {
+            let Some(file) = store.find_file(repo, name)? else {
+                return Ok(Answer::Fetch(live()?, Item::File(name.clone())));
+            };
+            (file, FILE, IMMUTABLE)
+        }
+        Endpoint::Search(path) => {
+            let query = uri.query().map(|query| format!("?{query}"));
+            let query = format!("{path}{}", query.unwrap_or_default());
+            return Ok(Answer::Search(live()?, query));
+        }
     };
-    let response = file.map(|file| stored(file, content_type, cache_control, uri, headers));
-    response.transpose().context("cannot read stored file")
+    let response = stored(file, content_type, cache_control, uri, headers);
+    Ok(Answer::Ready(response.context("cannot read stored file")?))
+}
+
+/// Streams a file that is still being fetched.
+fn incoming(attempt: Attempt) -> Response {
+    let headers = [(CONTENT_TYPE, FILE), (CACHE_CONTROL, IMMUTABLE)];
+    // A response without content would be complete before the file is verified.
+    let size = attempt.size.filter(|size| *size > 0);
+    let size = size.map(|size| [(CONTENT_LENGTH, size.to_string())]);
+    (headers, size, Body::from_stream(attempt.content())).into_response()
+}
+
+async fn search(repo: &LiveRepo, query: String) -> Response {
+    match repo.search(query).await {
+        Ok(results) => {
+            let content_type = results.content_type.map(|value| [(CONTENT_TYPE, value)]);
+            (results.status, content_type, results.content).into_response()
+        }
+        // Clients distinguish these.
+        Err(FetchError::Status { status, .. }) if status.is_client_error() => {
+            status.into_response()
+        }
+        Err(FetchError::RequestPath(_)) => StatusCode::BAD_REQUEST.into_response(),
+        Err(error) => {
+            if !matches!(error, FetchError::NoSource(_)) {
+                let error = &error as &dyn std::error::Error;
+                tracing::warn!(error, "cannot search");
+            }
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+    }
 }
 
 /// The publishers in the catalog, or only the requested one.

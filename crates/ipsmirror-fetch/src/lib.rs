@@ -41,7 +41,7 @@ pub enum Error {
     #[error("{url} is larger than the limit of {max_size} bytes")]
     TooLarge { url: String, max_size: u64 },
     /// Every source is either down, or was tried already.
-    #[error("no source left to try for {0}")]
+    #[error("no source is available for {0}: all are down, disabled or have failed")]
     NoSource(String),
 }
 

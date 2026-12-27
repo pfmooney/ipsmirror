@@ -706,6 +706,7 @@ dependencies = [
  "httpdate",
  "ips-catalog",
  "ips-types",
+ "ipsmirror-fetch",
  "ipsmirror-store",
  "serde",
  "serde_json",

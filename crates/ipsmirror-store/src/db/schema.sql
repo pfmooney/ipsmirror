@@ -7,8 +7,9 @@
 -- are not reused.
 
 CREATE TABLE repo (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL UNIQUE,
+    revision INTEGER NOT NULL DEFAULT 0,    -- changes with the sources
     url TEXT NOT NULL,              -- of the main source
     catalog INTEGER,                -- number of the current catalog
     last_check INTEGER,

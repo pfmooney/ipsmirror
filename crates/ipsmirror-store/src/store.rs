@@ -14,7 +14,7 @@ use crate::db::ManifestRow;
 use crate::disk::crash_point;
 use crate::verify::{ATTRS, Requirement, check_catalog, check_manifest};
 use crate::{
-    Database, Disk, Document, Error, FileId, FileInfo, FileKey, FileWriter, RepoName, Result,
+    Database, Disk, Document, Error, FileId, FileInfo, FileKey, FileWriter, Repo, RepoName, Result,
 };
 
 /// The state of the server: files on disk, and the database about them.
@@ -201,12 +201,7 @@ impl Store {
     ///
     /// It must have the digest listed in the catalog. If there is none, the
     /// manifest itself must name the package.
-    pub fn put_manifest(
-        &self,
-        repo: &RepoName,
-        package: &Package,
-        document: Document,
-    ) -> Result<()> {
+    pub fn put_manifest(&self, repo: &Repo, package: &Package, document: Document) -> Result<()> {
         let fmri = &package.fmri;
         if fmri.publisher().is_none() || fmri.version().is_none() {
             return Err(Error::IncompleteFmri(fmri.to_string()));
@@ -215,15 +210,24 @@ impl Store {
         let temp = self.disk.write_manifest(&document)?;
         crash_point("manifest synced");
 
-        let _claim = self.claims.claim([Subject::Repo(repo.clone())]);
+        let name = &repo.name;
+        let _claim = self.claims.claim([Subject::Repo(name.clone())]);
+        self.db.check_repo(repo)?;
+        // Replacing it with the same would make its files unknown meanwhile.
+        if let Some(row) = self.db.manifest(name, fmri)?
+            && row.sha1 == sha1
+            && self.disk.open_manifest(name, fmri, row.size)?.is_some()
+        {
+            return Ok(());
+        }
         // Both would have the same path, so the old one must go first.
-        self.db.delete_package(repo, fmri)?;
+        self.db.delete_package(name, fmri)?;
         crash_point("old manifest row deleted");
-        self.disk.place_manifest(temp, repo, fmri)?;
+        self.disk.place_manifest(temp, name, fmri)?;
         crash_point("manifest in place");
         self.db
             .insert_package(repo, fmri, &manifest, &sha1, document.content.len())
-            .inspect_err(|_| self.disk.remove_manifest(repo, fmri))
+            .inspect_err(|_| self.disk.remove_manifest(name, fmri))
     }
 
     /// Opens the manifest of a package. The FMRI needs a version, but not a
@@ -290,7 +294,7 @@ impl Store {
     /// can be left out, and are then not available to clients.
     pub fn put_catalog<'a>(
         &self,
-        repo: &RepoName,
+        repo: &Repo,
         attrs: Document<'a>,
         files: impl IntoIterator<Item = (CatalogFile, Document<'a>)>,
     ) -> Result<()> {
@@ -303,15 +307,16 @@ impl Store {
         documents.insert(ATTRS, &attrs);
         let temp = self.disk.write_catalog(&documents)?;
 
-        let _claim = self.claims.claim([Subject::Repo(repo.clone())]);
+        let name = &repo.name;
+        let _claim = self.claims.claim([Subject::Repo(name.clone())]);
         self.db.check_repo(repo)?;
-        let number = self.disk.place_catalog(temp, repo)?;
+        let number = self.disk.place_catalog(temp, name)?;
         crash_point("catalog in place");
         self.db
             .replace_catalog(repo, number, &documents, &packages)
-            .inspect_err(|_| self.disk.remove_catalog(repo, number))?;
+            .inspect_err(|_| self.disk.remove_catalog(name, number))?;
         crash_point("catalog switched");
-        self.disk.remove_other_catalogs(repo, number);
+        self.disk.remove_other_catalogs(name, number);
         Ok(())
     }
 }

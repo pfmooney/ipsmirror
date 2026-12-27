@@ -108,6 +108,26 @@ fn rejects_wrong_sizes() {
 }
 
 #[test]
+fn expected_sizes() {
+    let (_dir, store) = open();
+    let sized = |size| Payload {
+        compressed_size: size,
+        ..payload(CONTENT, CONTENT)
+    };
+    for (name, sizes, expected) in [
+        ("one", &[Some(5)][..], Some(5)),
+        ("different", &[Some(5), Some(6)], None),
+        ("partly", &[Some(5), None], None),
+        ("unknown", &[None], None),
+    ] {
+        let payloads: Vec<_> = sizes.iter().map(|size| sized(*size)).collect();
+        let repo = add_repo(&store, name, &payloads);
+        let writer = store.new_file(&repo, &payloads[0].name).unwrap();
+        assert_eq!(writer.expected_size(), expected, "{name}");
+    }
+}
+
+#[test]
 fn uncompressed_files() {
     let (_dir, store) = open();
     let mut known = payload(CONTENT, &gzip(CONTENT, 6));

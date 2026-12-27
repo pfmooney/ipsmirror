@@ -2,7 +2,10 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Tests with a real server, whose store has a part of a real repository.
+//! Tests with a real server, whose store has a part of a real repository. Those
+//! in this file are about local state, and run with the `offline` setting.
+
+mod mirroring;
 
 use std::fs;
 use std::io::Write as _;
@@ -14,7 +17,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use ips_catalog::CatalogPart;
 use ips_types::{HashAlgorithm, Hasher};
 use ipsmirror_store::{Document, RepoName, Sources, Store};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -22,7 +25,11 @@ use tokio::sync::oneshot;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 
+use crate::config::Config;
+use crate::mirror::Mirror;
 use crate::server::{self, SHUTDOWN_TIMEOUT};
+
+const OFFLINE: &str = "offline = true";
 
 const REPO: &str = "omnios/151060/core";
 const BASE: &[u8] = include_bytes!("../../crates/ips-catalog/tests/data/catalog.base.C");
@@ -75,8 +82,9 @@ fn add_repo(store: &Store, name: &str) -> RepoName {
 
 fn put_catalog(store: &Store, repo: &RepoName, base: &[u8], modified: u64) {
     let part = ("catalog.base.C".parse().unwrap(), document(base, modified));
+    let repo = store.db().repo(repo).unwrap();
     store
-        .put_catalog(repo, document(&attrs(base), modified), [part])
+        .put_catalog(&repo, document(&attrs(base), modified), [part])
         .unwrap();
 }
 
@@ -91,7 +99,11 @@ fn fill(store: &Store, repo: &RepoName) {
         .last()
         .unwrap();
     store
-        .put_manifest(repo, &package, document(MANIFEST, MODIFIED_SECONDS))
+        .put_manifest(
+            &store.db().repo(repo).unwrap(),
+            &package,
+            document(MANIFEST, MODIFIED_SECONDS),
+        )
         .unwrap();
     let name = FILE_PATH.rsplit('/').next().unwrap().parse().unwrap();
     let mut writer = store.new_file(repo, &name).unwrap();
@@ -100,23 +112,27 @@ fn fill(store: &Store, repo: &RepoName) {
 }
 
 struct TestServer {
-    store: Arc<Store>,
+    mirror: Arc<Mirror>,
     address: SocketAddr,
     shutdown: oneshot::Sender<()>,
     task: JoinHandle<()>,
 }
 
 impl TestServer {
-    async fn start(state: &Path) -> Self {
+    async fn start(state: &Path, settings: &str) -> Self {
+        // Both are not used here, but have to be there.
+        let required = "listen = \"[::1]:0\"\nstate_dir = \"\"\n";
+        let config: Config = toml::from_str(&format!("{required}{settings}")).unwrap();
         let store = Arc::new(Store::open(state, true).unwrap());
+        let mirror = Arc::new(Mirror::new(store, config).unwrap());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (shutdown, stopped) = oneshot::channel();
-        let task = tokio::spawn(server::run(store.clone(), listener, async {
+        let task = tokio::spawn(server::run(mirror.clone(), listener, async {
             let _ = stopped.await;
         }));
         Self {
-            store,
+            mirror,
             address,
             shutdown,
             task,
@@ -126,10 +142,14 @@ impl TestServer {
     /// Serves `REPO`, and `omnios` without content.
     async fn new() -> (TempDir, Self) {
         let state = tempfile::tempdir().unwrap();
-        let server = Self::start(state.path()).await;
-        fill(&server.store, &add_repo(&server.store, REPO));
-        add_repo(&server.store, "omnios");
+        let server = Self::start(state.path(), OFFLINE).await;
+        fill(server.store(), &add_repo(server.store(), REPO));
+        add_repo(server.store(), "omnios");
         (state, server)
+    }
+
+    fn store(&self) -> &Store {
+        self.mirror.store()
     }
 
     async fn stop(self) {
@@ -249,7 +269,7 @@ async fn conditional_requests() {
 
     // The source went back to an older catalog.
     let repo = REPO.parse().unwrap();
-    put_catalog(&server.store, &repo, BASE, MODIFIED_SECONDS - 1);
+    put_catalog(server.store(), &repo, BASE, MODIFIED_SECONDS - 1);
     let header = format!("If-Modified-Since: {MODIFIED}\r\n");
     let reply = server.request("GET", &path, &header).await;
     assert_eq!(reply.status, 200);
@@ -287,7 +307,7 @@ async fn generated_documents() {
     }
 
     // The other repository has no catalog.
-    assert_eq!(server.status("/repo/omnios/publisher/0/").await, 404);
+    assert_eq!(server.status("/repo/omnios/publisher/0/").await, 503);
     assert_eq!(server.status("/repo/omnios/status/0").await, 200);
 }
 
@@ -297,7 +317,7 @@ async fn several_publishers() {
     let packages = json!({"x": [{"version": "1,5.11"}]});
     let base = sign(json!({"one": packages, "two": packages}));
     let repo = REPO.parse().unwrap();
-    put_catalog(&server.store, &repo, &base, MODIFIED_SECONDS);
+    put_catalog(server.store(), &repo, &base, MODIFIED_SECONDS);
     for (path, expected) in [
         ("publisher/0/", &["one", "two"][..]),
         ("one/publisher/0/", &["one"]),
@@ -317,7 +337,7 @@ async fn empty_catalog() {
     let (_state, server) = TestServer::new().await;
     let base = sign(json!({"omnios": {}}));
     let repo = REPO.parse().unwrap();
-    put_catalog(&server.store, &repo, &base, MODIFIED_SECONDS);
+    put_catalog(server.store(), &repo, &base, MODIFIED_SECONDS);
     for path in [
         "catalog/1/catalog.base.C",
         "omnios/catalog/1/catalog.base.C",
@@ -330,13 +350,13 @@ async fn empty_catalog() {
 #[tokio::test]
 async fn repos_change_while_serving() {
     let state = tempfile::tempdir().unwrap();
-    let server = TestServer::start(state.path()).await;
+    let server = TestServer::start(state.path(), OFFLINE).await;
     assert_eq!(server.get("versions/0/").await.status, 404);
-    let repo = add_repo(&server.store, REPO);
+    let repo = add_repo(server.store(), REPO);
     assert_eq!(server.get("versions/0/").await.status, 200);
-    fill(&server.store, &repo);
+    fill(server.store(), &repo);
     assert_eq!(server.get(FILE_PATH).await.status, 200);
-    server.store.remove_repo(&repo).unwrap();
+    server.store().remove_repo(&repo).unwrap();
     for path in ["versions/0/", "catalog/1/catalog.attrs", FILE_PATH] {
         assert_eq!(server.get(path).await.status, 404);
     }
@@ -346,16 +366,13 @@ async fn repos_change_while_serving() {
 async fn not_available() {
     let (_state, server) = TestServer::new().await;
     for path in [
-        // Known from a manifest and the catalog, but not stored
-        "file/1/6e779d3fbc2fb8c609481e129b46bbbf131a5bb9",
-        "manifest/0/compress%2Fgzip@1.15%2C5.11-151060.0%3A20261022T123735Z",
-        // Unknown
         "file/1/0000000000000000000000000000000000000000",
         "manifest/0/x@1",
         "catalog/1/catalog.summary.C",
         "catalog/1/",
         // Another publisher
         "other/publisher/0",
+        "other/catalog/1/catalog.attrs",
         &format!("other/{MANIFEST_PATH}"),
         // Hostile
         "catalog/1/../catalog.attrs",
@@ -365,6 +382,18 @@ async fn not_available() {
     ] {
         let reply = server.get(path).await;
         assert_eq!((reply.status, reply.body.len()), (404, 0), "{path}");
+    }
+    for path in [
+        "file/1/6e779d3fbc2fb8c609481e129b46bbbf131a5bb9",
+        "manifest/0/compress%2Fgzip@1.15%2C5.11-151060.0%3A20261022T123735Z",
+        "search/1/x",
+    ] {
+        let reply = server.get(path).await;
+        assert_eq!((reply.status, reply.body.len()), (503, 0), "{path}");
+    }
+    // Without a catalog, nothing is known about these.
+    for path in ["manifest/0/x@1", "catalog/1/catalog.attrs"] {
+        assert_eq!(server.status(&format!("/repo/omnios/{path}")).await, 503);
     }
     for path in [
         "/",
@@ -404,7 +433,7 @@ async fn restart() {
     }
     server.stop().await;
 
-    let server = TestServer::start(state.path()).await;
+    let server = TestServer::start(state.path(), OFFLINE).await;
     for (path, before) in paths.iter().zip(before) {
         assert!(server.get(path).await.body == before, "{path}");
     }

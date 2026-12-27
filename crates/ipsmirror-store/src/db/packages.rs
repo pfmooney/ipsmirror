@@ -8,7 +8,7 @@ use ips_types::{ContentHash, Digest, Fmri, HashAlgorithm};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, named_params, params};
 
 use super::files::digests;
-use super::{Database, conversion_error, fmri, parsed_option, repo_id};
+use super::{Database, Repo, conversion_error, current_id, fmri, parsed, parsed_option, repo_id};
 use crate::verify::{Digests, Expected, Requirement};
 use crate::{Error, RepoName, Result};
 
@@ -18,6 +18,7 @@ pub(crate) struct ManifestRow {
     /// Always has a publisher.
     pub fmri: Fmri,
     pub size: u64,
+    pub sha1: ContentHash,
 }
 
 impl Database {
@@ -95,6 +96,7 @@ impl Database {
                     id: row.get("id")?,
                     fmri: super::fmri(row)?,
                     size: row.get("manifest_size")?,
+                    sha1: parsed(row, "manifest_sha1")?,
                 })
             })
             .optional()?;
@@ -103,7 +105,7 @@ impl Database {
 
     pub(crate) fn insert_package(
         &self,
-        repo: &RepoName,
+        repo: &Repo,
         fmri: &Fmri,
         manifest: &Manifest,
         sha1: &ContentHash,
@@ -125,7 +127,7 @@ impl Database {
                     :size, :sha1)",
             )?
             .execute(named_params! {
-                ":repo_id": repo_id(tx, repo)?,
+                ":repo_id": current_id(tx, repo)?,
                 ":stem": fmri.stem(),
                 ":version": version.map(ToString::to_string),
                 ":publisher": fmri.publisher(),

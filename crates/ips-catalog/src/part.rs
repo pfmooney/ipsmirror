@@ -12,7 +12,7 @@ use crate::CatalogError;
 use crate::attrs::sha1;
 
 /// One package version, as listed in a catalog.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Package {
     /// Always has a publisher and a version.
     pub fmri: Fmri,

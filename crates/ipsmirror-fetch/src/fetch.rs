@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
-use reqwest::header::{IF_MODIFIED_SINCE, LAST_MODIFIED};
+use reqwest::header::{CONTENT_TYPE, HeaderValue, IF_MODIFIED_SINCE, LAST_MODIFIED};
 use reqwest::{StatusCode, Url};
 use tokio::sync::Semaphore;
 use tokio::time::{Instant, sleep};
@@ -281,6 +281,10 @@ impl Response {
     /// The size of the body, if known in advance.
     pub fn content_length(&self) -> Option<u64> {
         self.content_length
+    }
+
+    pub fn content_type(&self) -> Option<&HeaderValue> {
+        self.http.headers().get(CONTENT_TYPE)
     }
 
     pub fn last_modified(&self) -> Option<SystemTime> {

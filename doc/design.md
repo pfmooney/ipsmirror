@@ -13,8 +13,10 @@ metadata operations reach it instead of the upstream repository.
   the raw path to keep percent-encoded package names intact.
 - Clients may insert the publisher before the operation, as in
   `/repo/{repo name}/{publisher}/catalog/1/...`. Both forms are accepted.
+- A repo mirrors a single publisher. For a depot with several, add one repo for
+  each, with the publisher in the URL of the source: `http://host/repo/pub`.
 - Served endpoints: `versions/0`, `publisher/0` and `/1`, `catalog/1`,
-  `manifest/0` and `/1`, `file/0` and `/1`, `status/0`. `search` is passed
+  `manifest/0` and `/1`, `file/0` and `/1`, `status/0`. `search/1` is passed
   through to the main source. Publishing is not supported.
 - Publisher responses omit upstream origins and mirrors, so clients keep using
   this server.
@@ -27,7 +29,8 @@ metadata operations reach it instead of the upstream repository.
   an upstream check if the configured cooldown has expired. The request waits
   for the result up to a timeout, then falls back to the last good catalog.
   Simultaneous requests share one check. An admin operation can force one.
-  The cooldown also starts when a check fails. With a timeout of 0, the last good
+  The cooldown also starts when a check fails, unless no catalog is stored yet,
+  as there would be nothing to serve meanwhile. With a timeout of 0, the last good
   catalog is always served at once, and the check runs in the background.
 - **Catalog commit**: download to a temporary location, verify every part, then
   switch to the new snapshot in one step. Catalogs are signed, so they are
@@ -35,8 +38,9 @@ metadata operations reach it instead of the upstream repository.
 - The upstream `Last-Modified` of metadata is kept as the modification time of
   the stored file and passed on, as clients use it for conditional requests.
 - **Manifests** are fetched eagerly in the background after a catalog change,
-  with bounded concurrency. One requested by a client jumps the queue. They are
-  stored on disk and parsed into SQLite.
+  with bounded concurrency. One requested by a client jumps the queue. The next
+  successful catalog check resumes with those that are still missing, even if the
+  catalog is the same. They are stored on disk and parsed into SQLite.
 
 ## File store
 
@@ -76,6 +80,9 @@ metadata operations reach it instead of the upstream repository.
   be given a way to bail out.
 - A file is added before its database row, and a row is removed before its file.
   A crash can leave an orphan file, but not a row pointing at nothing.
+- Each repo has an ID that is never reused, and a revision that changes with its
+  sources. Metadata is only stored while both are the same as when it was
+  requested, so nothing from a removed repo or former source is kept.
 - If a file is missing or the wrong size when requested, its row is dropped and
   the file is fetched again.
 - Disk paths identify the repo, package and hash (including variants), so

@@ -4,6 +4,7 @@
 
 use std::fs;
 use std::net::SocketAddr;
+use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -18,6 +19,22 @@ pub struct Config {
     /// Whether files must match their SHA-2 hashes if there is a SHA-1 hash.
     #[serde(default = "enabled")]
     pub check_sha2: bool,
+    /// Never contact any source.
+    #[serde(default)]
+    pub offline: bool,
+    /// The number of parallel requests to sources, in total and to each. The
+    /// total should be higher, so that a slow source does not block others.
+    #[serde(default = "max_requests")]
+    pub max_requests: NonZeroU16,
+    #[serde(default = "max_requests_per_source")]
+    pub max_requests_per_source: NonZeroU16,
+    /// Seconds until a catalog is checked for changes again.
+    #[serde(default = "refresh_cooldown")]
+    pub refresh_cooldown: u64,
+    /// Seconds that clients wait for such a check before they get the last
+    /// known catalog. They give up on their own after 30 seconds.
+    #[serde(default = "refresh_timeout")]
+    pub refresh_timeout: u64,
 }
 
 impl Config {
@@ -30,6 +47,22 @@ impl Config {
 
 fn enabled() -> bool {
     true
+}
+
+fn max_requests() -> NonZeroU16 {
+    const { NonZeroU16::new(64).unwrap() }
+}
+
+fn max_requests_per_source() -> NonZeroU16 {
+    const { NonZeroU16::new(16).unwrap() }
+}
+
+fn refresh_cooldown() -> u64 {
+    300
+}
+
+fn refresh_timeout() -> u64 {
+    5
 }
 
 #[cfg(test)]
@@ -47,7 +80,8 @@ mod tests {
         let config = read("listen = \"[::1]:8080\"\nstate_dir = \"/state\"\n").unwrap();
         assert_eq!(config.listen.port(), 8080);
         assert_eq!(config.state_dir, Path::new("/state"));
-        assert!(config.check_sha2);
+        assert!(config.check_sha2 && !config.offline);
+        assert!(config.max_requests > config.max_requests_per_source);
     }
 
     #[test]

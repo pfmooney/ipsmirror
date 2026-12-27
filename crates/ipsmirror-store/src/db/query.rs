@@ -9,7 +9,7 @@ use std::time::SystemTime;
 use rusqlite::{Row, named_params};
 
 use super::files::file_key;
-use super::{Database, from_seconds, now, parsed, repo_id, time, to_seconds};
+use super::{Database, Repo, current_id, from_seconds, now, parsed, repo_id, time, to_seconds};
 use crate::{FileKey, RepoName, Result};
 
 /// Identifies a stored file until it is removed. Never reused.
@@ -77,7 +77,7 @@ pub struct Status {
 
 impl Database {
     /// Records that a refresh was attempted just now.
-    pub fn record_refresh(&self, repo: &RepoName, result: Result<(), &str>) -> Result<()> {
+    pub fn record_refresh(&self, repo: &Repo, result: Result<(), &str>) -> Result<()> {
         let conn = self.lock();
         conn.execute(
             "UPDATE repo SET last_check = :now, last_error = :error,
@@ -86,7 +86,7 @@ impl Database {
             named_params! {
                 ":now": now(),
                 ":error": result.err(),
-                ":id": repo_id(&conn, repo)?,
+                ":id": current_id(&conn, repo)?,
             },
         )?;
         Ok(())

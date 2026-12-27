@@ -31,7 +31,9 @@ mod verify;
 
 use std::time::SystemTime;
 
-pub use db::{Database, FileFilter, FileId, FileInfo, RefreshState, RepoStatus, Sources, Status};
+pub use db::{
+    Database, FileFilter, FileId, FileInfo, RefreshState, Repo, RepoStatus, Sources, Status,
+};
 pub use disk::{Disk, DiskFile, FileWriter};
 pub use error::{Error, Rejection, Result};
 pub use names::{FileKey, RepoName, RepoNameError};

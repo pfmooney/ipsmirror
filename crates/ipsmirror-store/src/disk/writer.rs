@@ -78,6 +78,16 @@ impl FileWriter {
         File::open(self.temp.path()).at(self.temp.path())
     }
 
+    /// The size that the file must have, if the manifests agree on one.
+    pub fn expected_size(&self) -> Option<u64> {
+        let (first, others) = self.requirements.split_first()?;
+        let size = first.file.size?;
+        others
+            .iter()
+            .all(|r| r.file.size == Some(size))
+            .then_some(size)
+    }
+
     /// The number of bytes that readers can expect to find.
     pub fn written(&self) -> u64 {
         self.meter.size()
