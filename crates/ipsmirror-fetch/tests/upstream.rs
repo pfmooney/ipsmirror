@@ -379,6 +379,26 @@ async fn only_stalled_bodies_time_out() {
     assert!(!upstream.is_main_down());
 }
 
+/// The caller may be busy for long, for instance with a slow disk.
+#[tokio::test]
+async fn slow_caller_is_not_held_against_the_source() {
+    let main = FakeServer::start(|_| Reply::ok(vec![0; 1000]).slow(1, 0)).await;
+    let mirror = FakeServer::start(|_| Reply::ok("mirror").slow(6, 0)).await;
+    let upstream = unlimited(&main, &[&mirror]);
+    get(fetch(&upstream, file())).await.unwrap();
+    for _ in 0..3 {
+        let mut response = fetch(&upstream, file()).next_response().await.unwrap();
+        skip(11).await;
+        while response.chunk().await.unwrap().is_some() {
+            skip(11).await;
+        }
+        response.finish(Ok(()));
+    }
+    assert!(!upstream.is_main_down());
+    // The mirror only got the first request, as it was new.
+    assert_eq!((mirror.requests().len(), main.requests().len()), (1, 3));
+}
+
 #[tokio::test]
 async fn source_that_only_answers_probes() {
     let server = FakeServer::start(|path| match path {

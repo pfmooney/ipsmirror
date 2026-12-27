@@ -38,6 +38,8 @@ pub enum Error {
         #[source]
         error: reqwest::Error,
     },
+    #[error("nothing received from {url} for too long")]
+    Timeout { url: String },
     #[error("{url} has the wrong size, expected {expected}")]
     WrongSize { url: String, expected: Size },
     /// Every source is either down, or was tried already.
@@ -58,5 +60,13 @@ impl Error {
             [StatusCode::REQUEST_TIMEOUT, StatusCode::TOO_MANY_REQUESTS];
         matches!(self, Self::Status { status, .. }
             if status.is_client_error() && !TEMPORARY.contains(status))
+    }
+
+    fn is_timeout(&self) -> bool {
+        match self {
+            Self::Timeout { .. } => true,
+            Self::Http { error, .. } => error.is_timeout(),
+            _ => false,
+        }
     }
 }

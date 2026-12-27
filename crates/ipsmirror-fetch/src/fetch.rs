@@ -10,7 +10,7 @@ use bytes::Bytes;
 use reqwest::header::{CONTENT_TYPE, HeaderValue, IF_MODIFIED_SINCE, LAST_MODIFIED};
 use reqwest::{StatusCode, Url};
 use tokio::sync::Semaphore;
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep, timeout};
 use tracing::debug;
 
 use crate::source::{Permit, Source};
@@ -25,6 +25,24 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The wait before asking the main source a second time.
 const RETRY_DELAY: Duration = Duration::from_millis(500);
+
+/// Waits for a response or for more of its body.
+///
+/// The client's own timeout for this would also count the time between two
+/// waits, and thus blame the source if the caller is slow.
+pub(crate) async fn receive<T>(
+    url: &str,
+    data: impl Future<Output = reqwest::Result<T>>,
+) -> Result<T, Error> {
+    let url = || url.to_owned();
+    match timeout(STALL_TIMEOUT, data).await {
+        Ok(result) => result.map_err(|error| Error::Http {
+            url: url(),
+            error: error.without_url(),
+        }),
+        Err(_) => Err(Error::Timeout { url: url() }),
+    }
+}
 
 /// The connection pool and total request limit shared by all repos.
 #[derive(Clone)]
@@ -44,7 +62,6 @@ impl Client {
         let http = reqwest::Client::builder()
             .user_agent(concat!("ipsmirror/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(CONNECT_TIMEOUT)
-            .read_timeout(STALL_TIMEOUT)
             // Drops dead HTTP/2 connections, which would otherwise be used over
             // and over again. Not all systems have a TCP timeout for that.
             .http2_keep_alive_interval(STALL_TIMEOUT)
@@ -202,15 +219,11 @@ impl Fetch {
 
         let permit = source.acquire(&self.client.slots, self.priority).await;
         let started = Instant::now();
-        let http = match request.send().await {
+        let http = match receive(url.as_str(), request.send()).await {
             Ok(response) => response,
             Err(error) => {
-                let is_unreachable = error.is_connect() || error.is_timeout() && !self.is_search();
-                let error = Error::Http {
-                    url: url.to_string(),
-                    error: error.without_url(),
-                };
-                if is_unreachable {
+                let is_connect = matches!(&error, Error::Http { error, .. } if error.is_connect());
+                if is_connect || error.is_timeout() && !self.is_search() {
                     source.unreachable(started, &error);
                 } else if let Some(source) = measured {
                     source.failed(started, &error);
@@ -275,7 +288,7 @@ pub struct Response {
     started: Instant,
     latency: Duration,
     received: u64,
-    /// From the headers to the last data received.
+    /// The time spent waiting for the body, without that taken by the caller.
     transfer: Duration,
 }
 
@@ -302,10 +315,11 @@ impl Response {
     /// Returns the next part of the body exactly as received, or `None` at its
     /// end. After an error, the response is of no further use.
     pub async fn chunk(&mut self) -> Result<Option<Bytes>, Error> {
-        let error = match self.http.chunk().await {
+        let waiting = Instant::now();
+        let error = match receive(&self.url, self.http.chunk()).await {
             Ok(Some(chunk)) => {
                 self.received += chunk.len() as u64;
-                self.transfer = self.started.elapsed() - self.latency;
+                self.transfer += waiting.elapsed();
                 if let Some(source) = &self.measured {
                     source.progressed(self.latency, self.received, self.transfer);
                 }
@@ -319,15 +333,11 @@ impl Response {
                 return Ok(None);
             }
             Ok(None) => self.wrong_size(),
-            Err(error) => Error::Http {
-                url: self.url.clone(),
-                error: error.without_url(),
-            },
+            Err(error) => error,
         };
         self.permit = None;
-        let stalled = matches!(&error, Error::Http { error, .. } if error.is_timeout());
         match &self.measured {
-            Some(source) if stalled => source.stalled(self.started, &error),
+            Some(source) if error.is_timeout() => source.stalled(self.started, &error),
             Some(source) => source.failed(self.started, &error),
             None => {}
         }

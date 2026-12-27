@@ -12,6 +12,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::{Instant, interval_at};
 use tracing::{debug, info, warn};
 
+use crate::fetch::receive;
 use crate::{Error, Priority, Request, Size};
 
 /// Assumed for bodies of unknown size. Smaller ones are not used to measure
@@ -242,7 +243,7 @@ async fn probe(
         let mut interval = interval_at(Instant::now() + delay, PROBE_INTERVAL);
         loop {
             interval.tick().await;
-            if http.get(&url).send().await.is_ok() {
+            if receive(&url, http.get(&url).send()).await.is_ok() {
                 break;
             }
         }
