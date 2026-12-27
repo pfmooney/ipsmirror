@@ -1,0 +1,294 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+use ips_types::{ContentHash, Digest, HashAlgorithm, HashError};
+
+use crate::Action;
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PayloadError {
+    #[error(transparent)]
+    Hash(#[from] HashError),
+    #[error("invalid value {value:?} for {key}")]
+    Size { key: &'static str, value: String },
+    #[error("{0} does not have one entry per certificate")]
+    ChainLength(String),
+}
+
+/// A file referenced by a manifest.
+///
+/// Repositories transfer files gzip-compressed. As not all hashes and sizes
+/// are always given, the caller must check `compressed` for what it can verify.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Payload {
+    /// The name to request the file by.
+    pub name: ContentHash,
+    /// Known hashes of the file as transferred.
+    pub compressed: Vec<Digest>,
+    /// Known hashes of the file after decompression.
+    pub uncompressed: Vec<Digest>,
+    /// Size after decompression.
+    pub size: Option<u64>,
+    /// Size as transferred.
+    pub compressed_size: Option<u64>,
+}
+
+const SHA2: [HashAlgorithm; 2] = [HashAlgorithm::Sha256, HashAlgorithm::Sha512t256];
+
+pub(crate) fn payloads(action: &Action) -> Vec<Result<Payload, PayloadError>> {
+    let content = action.hash().map(|hash| content(action, hash));
+    let chain = match chain(action) {
+        Ok(chain) => chain.into_iter().map(Ok).collect(),
+        Err(error) => vec![Err(error)],
+    };
+    content.into_iter().chain(chain).collect()
+}
+
+fn content(action: &Action, name: &str) -> Result<Payload, PayloadError> {
+    let name: ContentHash = name.parse()?;
+    let mut uncompressed: Vec<_> = name_digest(&name).into_iter().collect();
+    let mut compressed = Vec::new();
+
+    if let Some(value) = action.value("chash") {
+        compressed.push(digest(HashAlgorithm::Sha1, value)?);
+    }
+    for algorithm in SHA2 {
+        for value in action.values(&format!("pkg.hash.{algorithm}")) {
+            uncompressed.push(digest(algorithm, value)?);
+        }
+        for value in action.values(&format!("pkg.chash.{algorithm}")) {
+            compressed.push(digest(algorithm, value)?);
+        }
+    }
+    // Values look like `gzip:sha256:<hash>`. Other methods than these two only
+    // cover parts of a file, and new algorithms may be added.
+    for value in action.values("pkg.content-hash") {
+        let mut fields = value.splitn(3, ':');
+        let (Some(method), Some(algorithm), Some(value)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let digests = match method {
+            "file" => &mut uncompressed,
+            "gzip" => &mut compressed,
+            _ => continue,
+        };
+        if let Ok(algorithm) = algorithm.parse() {
+            digests.push(digest(algorithm, value)?);
+        }
+    }
+
+    Ok(Payload {
+        name,
+        compressed,
+        uncompressed,
+        size: action
+            .value("pkg.size")
+            .map(|v| size("pkg.size", v))
+            .transpose()?,
+        compressed_size: action
+            .value("pkg.csize")
+            .map(|v| size("pkg.csize", v))
+            .transpose()?,
+    })
+}
+
+/// The chain attributes are parallel lists, separated by spaces.
+fn chain(action: &Action) -> Result<Vec<Payload>, PayloadError> {
+    // Files are requested by their oldest type of hash.
+    let Some(names) = ["chain", "pkg.chain.sha256", "pkg.chain.sha512t_256"]
+        .iter()
+        .find_map(|key| action.value(key))
+    else {
+        return Ok(Vec::new());
+    };
+    let mut payloads = names
+        .split_whitespace()
+        .map(|name| {
+            let name: ContentHash = name.parse()?;
+            Ok(Payload {
+                uncompressed: name_digest(&name).into_iter().collect(),
+                name,
+                compressed: Vec::new(),
+                size: None,
+                compressed_size: None,
+            })
+        })
+        .collect::<Result<Vec<_>, PayloadError>>()?;
+
+    let count = payloads.len();
+    let list = |key: &str| chain_list(action, key, count);
+    for (payload, value) in payloads.iter_mut().zip(list("chain.chashes")?) {
+        payload.compressed.push(digest(HashAlgorithm::Sha1, value)?);
+    }
+    for algorithm in SHA2 {
+        let hashes = list(&format!("pkg.chain.{algorithm}"))?;
+        for (payload, value) in payloads.iter_mut().zip(hashes) {
+            payload.uncompressed.push(digest(algorithm, value)?);
+        }
+        let hashes = list(&format!("pkg.chain.chashes.{algorithm}"))?;
+        for (payload, value) in payloads.iter_mut().zip(hashes) {
+            payload.compressed.push(digest(algorithm, value)?);
+        }
+    }
+    for (payload, value) in payloads.iter_mut().zip(list("chain.sizes")?) {
+        payload.size = Some(size("chain.sizes", value)?);
+    }
+    for (payload, value) in payloads.iter_mut().zip(list("chain.csizes")?) {
+        payload.compressed_size = Some(size("chain.csizes", value)?);
+    }
+    Ok(payloads)
+}
+
+/// The entries of a chain attribute, or none if it is missing.
+fn chain_list<'a>(
+    action: &'a Action,
+    key: &str,
+    count: usize,
+) -> Result<Vec<&'a str>, PayloadError> {
+    let Some(list) = action.value(key) else {
+        return Ok(Vec::new());
+    };
+    let list: Vec<_> = list.split_whitespace().collect();
+    if list.len() != count {
+        return Err(PayloadError::ChainLength(key.to_owned()));
+    }
+    Ok(list)
+}
+
+/// Names as long as a SHA-1 hash are the SHA-1 of the uncompressed file. For
+/// longer ones the algorithm is ambiguous.
+fn name_digest(name: &ContentHash) -> Option<Digest> {
+    Digest::new(HashAlgorithm::Sha1, name.clone()).ok()
+}
+
+fn digest(algorithm: HashAlgorithm, value: &str) -> Result<Digest, HashError> {
+    Digest::new(algorithm, value.parse()?)
+}
+
+fn size(key: &'static str, value: &str) -> Result<u64, PayloadError> {
+    value.parse().map_err(|_| PayloadError::Size {
+        key,
+        value: value.to_owned(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn all(line: &str) -> Vec<Result<Payload, PayloadError>> {
+        payloads(&line.parse().unwrap())
+    }
+
+    fn strings(digests: &[Digest]) -> Vec<String> {
+        digests.iter().map(Digest::to_string).collect()
+    }
+
+    fn hex(digit: char, len: usize) -> String {
+        std::iter::repeat_n(digit, len).collect()
+    }
+
+    #[test]
+    fn all_hash_forms() {
+        let (name, chash) = (hex('a', 40), hex('b', 40));
+        let (c, d, e, f) = (hex('c', 64), hex('d', 64), hex('e', 64), hex('f', 64));
+        let payloads = all(&format!(
+            "file {name} chash={chash} path=x pkg.size=20 pkg.csize=10 \
+             pkg.content-hash=file:sha256:{c} pkg.content-hash=gzip:sha512t_256:{d} \
+             pkg.content-hash=gelf:sha512t_256:{c} pkg.content-hash=gzip:sha9:1234 \
+             pkg.hash.sha256={e} pkg.chash.sha256={f}"
+        ));
+        let [Ok(p)] = &payloads[..] else {
+            panic!("{payloads:?}")
+        };
+        assert_eq!(p.name.as_str(), name);
+        assert_eq!(
+            strings(&p.uncompressed),
+            [
+                format!("sha1:{name}"),
+                format!("sha256:{e}"),
+                format!("sha256:{c}")
+            ]
+        );
+        assert_eq!(
+            strings(&p.compressed),
+            [
+                format!("sha1:{chash}"),
+                format!("sha256:{f}"),
+                format!("sha512t_256:{d}")
+            ]
+        );
+        assert_eq!((p.size, p.compressed_size), (Some(20), Some(10)));
+    }
+
+    #[test]
+    fn signature_with_chain() {
+        let hashes: Vec<_> = ['1', '2', '3', '4', '5'].map(|c| hex(c, 40)).into();
+        let (g, h) = (hex('6', 64), hex('7', 64));
+        let line = format!(
+            "signature {} algorithm=rsa-sha256 value=00 version=0 \
+             chain=\"{} {}\" chain.chashes=\"{} {}\" chain.sizes=\"10 20\" \
+             chain.csizes=\"5 6\" pkg.chain.chashes.sha512t_256=\"{g} {h}\"",
+            hashes[0], hashes[1], hashes[2], hashes[3], hashes[4],
+        );
+        let payloads: Vec<_> = all(&line).into_iter().map(Result::unwrap).collect();
+        let names: Vec<_> = payloads.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, hashes[..3]);
+
+        let last = &payloads[2];
+        assert_eq!(
+            strings(&last.compressed),
+            [format!("sha1:{}", hashes[4]), format!("sha512t_256:{h}")]
+        );
+        assert_eq!((last.size, last.compressed_size), (Some(20), Some(6)));
+    }
+
+    #[test]
+    fn chain_without_certificate_or_sha1() {
+        let name = hex('a', 64);
+        let payloads = all(&format!(
+            "signature algorithm=sha256 value=00 pkg.chain.sha256={name}"
+        ));
+        let [Ok(p)] = &payloads[..] else {
+            panic!("{payloads:?}")
+        };
+        assert_eq!(p.name.as_str(), name);
+        assert_eq!(strings(&p.uncompressed), [format!("sha256:{name}")]);
+    }
+
+    #[test]
+    fn no_payload() {
+        assert!(all("dir path=usr").is_empty());
+        assert!(all("signature algorithm=sha256 value=00 chain=\"\"").is_empty());
+    }
+
+    #[test]
+    fn errors() {
+        let name = hex('a', 40);
+        assert!(matches!(
+            all("file NOHASH path=x")[..],
+            [Err(PayloadError::Hash(_))]
+        ));
+        assert!(matches!(
+            all("file ../../etc/passwd path=x")[..],
+            [Err(PayloadError::Hash(_))]
+        ));
+        assert!(matches!(
+            all(&format!("file {name} pkg.size=-1"))[..],
+            [Err(PayloadError::Size { .. })]
+        ));
+        assert!(matches!(
+            all(&format!("file {name} pkg.content-hash=gzip:sha256:{name}"))[..],
+            [Err(PayloadError::Hash(HashError::Length { .. }))]
+        ));
+        assert!(matches!(
+            all(&format!(
+                "signature {name} chain={name} chain.sizes=\"1 2\""
+            ))[..],
+            [Ok(_), Err(PayloadError::ChainLength(_))]
+        ));
+    }
+}
