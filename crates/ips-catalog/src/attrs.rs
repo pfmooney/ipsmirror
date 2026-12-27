@@ -89,6 +89,8 @@ pub struct FileInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogAttrs {
     pub last_modified: Option<Timestamp>,
+    /// A catalog without any may lack `catalog.base.C`.
+    pub package_version_count: Option<u64>,
     /// All parts and update logs.
     pub files: BTreeMap<CatalogFile, FileInfo>,
 }
@@ -97,6 +99,7 @@ pub struct CatalogAttrs {
 #[serde(rename_all = "kebab-case")]
 struct RawAttrs {
     last_modified: Option<String>,
+    package_version_count: Option<u64>,
     parts: BTreeMap<String, RawFileInfo>,
     updates: BTreeMap<String, RawFileInfo>,
     version: u64,
@@ -119,6 +122,7 @@ impl CatalogAttrs {
         }
         Ok(Self {
             last_modified: timestamp(raw.last_modified)?,
+            package_version_count: raw.package_version_count,
             files: raw
                 .parts
                 .into_iter()
@@ -196,8 +200,17 @@ mod tests {
     fn optional_values() {
         let attrs = attrs(r#"{"catalog.base.C":{}}"#, "{}", 1).unwrap();
         assert_eq!(attrs.last_modified, None);
+        assert_eq!(attrs.package_version_count, None);
         let info = &attrs.files["catalog.base.C"];
         assert_eq!((info.last_modified, &info.signature), (None, &None));
+    }
+
+    #[test]
+    fn empty_catalog() {
+        let json = br#"{"last-modified":null,"package-version-count":0,"parts":{},"updates":{},"version":1}"#;
+        let attrs = CatalogAttrs::parse(json).unwrap();
+        assert_eq!(attrs.package_version_count, Some(0));
+        assert!(attrs.files.is_empty());
     }
 
     #[test]

@@ -23,8 +23,6 @@ pub enum ActionError {
     UnfinishedQuote,
     #[error("action has two different hashes")]
     ConflictingHash,
-    #[error("line continuation at end of manifest")]
-    UnfinishedContinuation,
 }
 
 /// One manifest entry: a type, possibly a hash, and `key=value` attributes.

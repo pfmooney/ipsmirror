@@ -18,6 +18,7 @@ fn attrs() {
         attrs.last_modified.unwrap().to_string(),
         "20261220T224429.984946Z"
     );
+    assert_eq!(attrs.package_version_count, Some(837));
     let names: Vec<_> = attrs.files.keys().map(|name| name.as_str()).collect();
     assert_eq!(
         names,

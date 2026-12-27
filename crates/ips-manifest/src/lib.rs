@@ -40,10 +40,8 @@ impl Manifest {
     ) -> Result<Self, E> {
         let mut actions = Vec::new();
         let mut continued = String::new();
-        let mut line = 0;
 
-        for text in lines {
-            line += 1;
+        for (index, text) in lines.into_iter().enumerate() {
             let text = text?;
             let text = text.as_ref().trim_start();
             if let Some(text) = text.strip_suffix('\\') {
@@ -59,13 +57,11 @@ impl Manifest {
                 continued.clear();
                 action
             };
+            let line = index + 1;
             actions.extend(action.map_err(|source| ParseError { line, source })?);
         }
 
-        if !continued.is_empty() {
-            let source = ActionError::UnfinishedContinuation;
-            return Err(ParseError { line, source }.into());
-        }
+        // Clients ignore a last line that is continued, so it is not an error.
         Ok(Self { actions })
     }
 
@@ -142,9 +138,14 @@ mod tests {
             Manifest::parse("set name=a value=b\n\nset name=a \\\n value\n".lines()).unwrap_err();
         assert_eq!(error.line, 4);
         assert_eq!(error.source, ActionError::MissingValue);
+    }
 
-        let error = Manifest::parse(["set name=a value=b \\"]).unwrap_err();
-        assert_eq!(error.source, ActionError::UnfinishedContinuation);
+    #[test]
+    fn ignores_unfinished_continuation() {
+        for end in ["\\", "set name=c value=d \\"] {
+            let manifest = Manifest::parse(["set name=a value=b", end]).unwrap();
+            assert_eq!(manifest.actions().len(), 1);
+        }
     }
 
     #[test]

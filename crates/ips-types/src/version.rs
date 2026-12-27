@@ -82,14 +82,13 @@ impl FromStr for Version {
         let (s, branch) = split_optional(s, '-');
         let (release, build_release) = split_optional(s, ',');
 
-        let timestamp: Option<Timestamp> = timestamp.map(str::parse).transpose()?;
-        if timestamp.is_some_and(|t| t.has_fraction()) {
+        if timestamp.is_some_and(|t| t.contains('.')) {
             return Err(VersionError::FractionalSeconds);
         }
         Ok(Self {
             release: release.parse()?,
             branch: branch.map(str::parse).transpose()?,
-            timestamp,
+            timestamp: timestamp.map(str::parse).transpose()?,
             build_release: match build_release {
                 Some(build_release) => build_release.parse()?,
                 None => DotSequence(vec![5, 11]),
@@ -189,6 +188,7 @@ mod tests {
             "1.0-1-2",
             "1.0-1,5.11",
             "1.0:",
+            "1.0:20260101T000000.000000Z",
             "1.0:20260101T000000.000001Z",
             "1.0:20261301T000000Z",
             "1.0 ",

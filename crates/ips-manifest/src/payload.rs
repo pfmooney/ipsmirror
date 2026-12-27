@@ -37,12 +37,25 @@ pub struct Payload {
 const SHA2: [HashAlgorithm; 2] = [HashAlgorithm::Sha256, HashAlgorithm::Sha512t256];
 
 pub(crate) fn payloads(action: &Action) -> Vec<Result<Payload, PayloadError>> {
-    let content = action.hash().map(|hash| content(action, hash));
+    let content = name(action).map(|name| content(action, name));
     let chain = match chain(action) {
         Ok(chain) => chain.into_iter().map(Ok).collect(),
         Err(error) => vec![Err(error)],
     };
     content.into_iter().chain(chain).collect()
+}
+
+/// The name of the content. Without a legacy hash, clients request it by its
+/// SHA-256 or else SHA-512/256 hash, but only as given by `pkg.content-hash`.
+fn name(action: &Action) -> Option<&str> {
+    action.hash().or_else(|| {
+        SHA2.iter().find_map(|algorithm| {
+            let prefix = format!("file:{algorithm}:");
+            action
+                .values("pkg.content-hash")
+                .find_map(|value| value.strip_prefix(&prefix))
+        })
+    })
 }
 
 fn content(action: &Action, name: &str) -> Result<Payload, PayloadError> {
@@ -97,8 +110,9 @@ fn content(action: &Action, name: &str) -> Result<Payload, PayloadError> {
 
 /// The chain attributes are parallel lists, separated by spaces.
 fn chain(action: &Action) -> Result<Vec<Payload>, PayloadError> {
-    // Files are requested by their oldest type of hash.
-    let Some(names) = ["chain", "pkg.chain.sha256", "pkg.chain.sha512t_256"]
+    // Unlike for other files, clients only look at the strongest type of SHA-2
+    // that they support.
+    let Some(names) = ["chain", "pkg.chain.sha512t_256", "pkg.chain.sha256"]
         .iter()
         .find_map(|key| action.value(key))
     else {
@@ -225,6 +239,41 @@ mod tests {
     }
 
     #[test]
+    fn name_from_content_hash() {
+        let [a, b, c, d] = ['a', 'b', 'c', 'd'].map(|c| hex(c, 64));
+        let both = all(&format!(
+            "file path=x pkg.content-hash=gzip:sha256:{a} \
+             pkg.content-hash=file:sha512t_256:{b} pkg.content-hash=file:sha256:{c} \
+             pkg.hash.sha256={c}"
+        ));
+        let [Ok(p)] = &both[..] else {
+            panic!("{both:?}")
+        };
+        assert_eq!(p.name.as_str(), c);
+        assert_eq!(strings(&p.compressed), [format!("sha256:{a}")]);
+        assert_eq!(
+            strings(&p.uncompressed),
+            [
+                format!("sha256:{c}"),
+                format!("sha512t_256:{b}"),
+                format!("sha256:{c}")
+            ]
+        );
+
+        let one = all(&format!(
+            "license license=x pkg.hash.sha256={d} pkg.content-hash=file:sha512t_256:{b}"
+        ));
+        let [Ok(p)] = &one[..] else { panic!("{one:?}") };
+        assert_eq!(p.name.as_str(), b);
+
+        let unnamed = format!(
+            "file path=x pkg.hash.sha256={d} pkg.content-hash=gzip:sha256:{a} \
+             pkg.content-hash=gelf:sha256:{c}"
+        );
+        assert!(all(&unnamed).is_empty());
+    }
+
+    #[test]
     fn signature_with_chain() {
         let hashes: Vec<_> = ['1', '2', '3', '4', '5'].map(|c| hex(c, 40)).into();
         let (g, h) = (hex('6', 64), hex('7', 64));
@@ -257,6 +306,16 @@ mod tests {
         };
         assert_eq!(p.name.as_str(), name);
         assert_eq!(strings(&p.uncompressed), [format!("sha256:{name}")]);
+
+        let preferred = hex('b', 64);
+        let payloads = all(&format!(
+            "signature algorithm=sha256 value=00 pkg.chain.sha256={name} \
+             pkg.chain.sha512t_256={preferred}"
+        ));
+        let [Ok(p)] = &payloads[..] else {
+            panic!("{payloads:?}")
+        };
+        assert_eq!(p.name.as_str(), preferred);
     }
 
     #[test]

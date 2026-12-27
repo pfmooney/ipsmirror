@@ -26,10 +26,6 @@ pub struct Timestamp {
 }
 
 impl Timestamp {
-    pub(crate) fn has_fraction(&self) -> bool {
-        self.micros != 0
-    }
-
     fn parse(s: &str) -> Option<Self> {
         let (date, time) = s.strip_suffix('Z')?.split_once('T')?;
         let (time, micros) = match time.split_once('.') {

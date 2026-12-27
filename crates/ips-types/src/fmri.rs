@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use std::fmt;
+use std::net::Ipv6Addr;
 use std::str::FromStr;
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
@@ -96,7 +97,11 @@ impl Fmri {
     }
 }
 
+/// Accepts host names, and IPv6 addresses in brackets.
 fn is_valid_publisher(s: &str) -> bool {
+    if let Some(address) = s.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return address.parse::<Ipv6Addr>().is_ok();
+    }
     !s.starts_with('.')
         && !s.is_empty()
         && s.bytes()
@@ -173,6 +178,7 @@ mod tests {
         for (input, expected) in [
             ("pkg://pub.example.org/a/b", "pkg://pub.example.org/a/b"),
             ("//pub/a/b", "pkg://pub/a/b"),
+            ("//[2001:DB8::1]/a@1", "pkg://[2001:DB8::1]/a@1,5.11"),
             ("pkg:///a/b", "pkg:/a/b"),
             ("pkg:/a/b", "pkg:/a/b"),
             ("/a/b", "pkg:/a/b"),
@@ -199,6 +205,11 @@ mod tests {
             "pkg://../a",
             "pkg://p_b/a",
             "pkg://p b/a",
+            "pkg://2001:db8::1/a",
+            "pkg://[2001:db8::1/a",
+            "pkg://[..]/a",
+            "pkg://[::1/../::1]/a",
+            "pkg://[::1%25eth0]/a",
             "..",
             "../a",
             "a/../b",
