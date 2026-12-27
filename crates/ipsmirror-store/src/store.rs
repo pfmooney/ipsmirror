@@ -360,12 +360,19 @@ impl Store {
     }
 
     /// Starts storing a new catalog with its `catalog.attrs`, which is verified.
-    /// Returns `None` if this is the current catalog.
-    pub fn new_catalog(&self, repo: &RepoName, attrs: FileWriter) -> Result<Option<NewCatalog>> {
+    /// Returns `None` if this is the current catalog, unless that is to be
+    /// replaced anyway, as its other files may be damaged.
+    pub fn new_catalog(
+        &self,
+        repo: &RepoName,
+        attrs: FileWriter,
+        replace_same: bool,
+    ) -> Result<Option<NewCatalog>> {
         self.db.repo(repo)?;
         let (temp, file) = attrs.finish()?;
         let missing = check_attrs(&temp.read()?)?;
-        if let Some((number, _)) = self.db.catalog_file(repo, ATTRS)?
+        if !replace_same
+            && let Some((number, _)) = self.db.catalog_file(repo, ATTRS)?
             && let Some(current) = self.find_catalog_file(repo, ATTRS)?
         {
             let path = self.disk.catalog_file_path(repo, number, ATTRS);

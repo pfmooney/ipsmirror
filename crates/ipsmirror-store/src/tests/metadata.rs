@@ -85,7 +85,7 @@ fn catalog_switch() {
     assert_eq!(read(base), old.base);
 
     assert_eq!(attrs(&store, &repo).unwrap(), new.attrs);
-    let again = store.new_catalog(&repo, written(&store, &new.attrs));
+    let again = store.new_catalog(&repo, written(&store, &new.attrs), false);
     assert!(again.unwrap().is_none());
     assert_eq!(store.db().missing_manifests(&repo).unwrap().len(), 2);
     assert_eq!(store.db().publisher(&repo).unwrap().unwrap(), "pub");
@@ -138,7 +138,7 @@ fn rejects_invalid_catalogs() {
     let other = Catalog::new(&[package(B1, b"")]);
     let put = |files: &[&str]| {
         let attrs = written(&store, &other.attrs);
-        let mut new = store.new_catalog(&repo, attrs).unwrap().unwrap();
+        let mut new = store.new_catalog(&repo, attrs, false).unwrap().unwrap();
         for name in files {
             new.add(&name.parse().unwrap(), written(&store, &other.base))?;
         }
@@ -723,7 +723,7 @@ fn several_publishers_and_empty_catalog() {
         r#"{{"created":null,"last-modified":null,"package-count":2,"package-version-count":2,"parts":{{"catalog.base.C":{{"signature-sha-1":"{sig}"}}}},"updates":{{}},"version":1}}"#
     ));
     let mut new = store
-        .new_catalog(&repo, written(&store, &attrs_bytes))
+        .new_catalog(&repo, written(&store, &attrs_bytes), false)
         .unwrap()
         .unwrap();
     new.add(&"catalog.base.C".parse().unwrap(), written(&store, &base))
@@ -738,7 +738,7 @@ fn several_publishers_and_empty_catalog() {
         r#"{"created":null,"last-modified":null,"package-count":0,"package-version-count":0,"parts":{},"updates":{},"version":1}"#,
     );
     let new = store
-        .new_catalog(&repo, written(&store, &empty_attrs))
+        .new_catalog(&repo, written(&store, &empty_attrs), false)
         .unwrap()
         .unwrap();
     store.put_catalog(&current(&store, &repo), new).unwrap();

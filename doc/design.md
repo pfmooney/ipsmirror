@@ -37,13 +37,14 @@ metadata operations reach it instead of the upstream repository.
   upstream check if the configured cooldown has expired. The request waits for the
   result up to a timeout, then falls back to the last good catalog. Simultaneous
   requests share one check. An admin operation can force one: it joins a check
-  that is already in progress, and otherwise always gets the catalog, even if the
-  source would say that it has not changed. A catalog that turns out to be damaged
-  is fetched again at once, in spite of the cooldown. The cooldown also starts
-  when a check fails, unless no catalog is stored yet, as there would be nothing
-  to serve meanwhile. It does start if the catalog has several publishers, as only
-  an admin can resolve that. With a timeout of 0, the last good catalog is always
-  served at once, and the check runs in the background.
+  that is already in progress, and otherwise always gets the catalog with all its
+  parts, even if it has not changed. This repairs any damage to the stored one.
+  A catalog that turns out to be damaged when it is read is fetched again at once,
+  in spite of the cooldown. The cooldown also starts when a check fails, unless no
+  catalog is stored yet, as there would be nothing to serve meanwhile. It does
+  start if the catalog has several publishers, as only an admin can resolve that.
+  With a timeout of 0, the last good catalog is always served at once, and the
+  check runs in the background.
 - **Catalog commit**: download to temporary files, verify every part, then switch
   to the new snapshot in one step. Until then, the previous one stays. Nothing
   that `catalog.attrs` lists is requested before its own signature was verified.

@@ -87,7 +87,7 @@ fn add_repo(store: &Store, name: &str) -> RepoName {
 
 fn put_catalog(store: &Store, repo: &RepoName, base: &[u8], modified: u64) {
     let attrs = written(store, &attrs(base), modified);
-    let Some(mut catalog) = store.new_catalog(repo, attrs).unwrap() else {
+    let Some(mut catalog) = store.new_catalog(repo, attrs, false).unwrap() else {
         return; // It is already the current one.
     };
     let name = "catalog.base.C".parse().unwrap();

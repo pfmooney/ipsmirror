@@ -1067,6 +1067,43 @@ async fn forced_refresh() {
     assert!(error.to_string().contains("unknown repository"));
 }
 
+/// Damage that keeps the size of a file is not noticed otherwise.
+#[tokio::test]
+async fn forced_refresh_repairs_the_catalog() {
+    let site = Site::new(&["a"], &[]);
+    let bad_base = Arc::new(AtomicBool::new(false));
+    let main = FakeServer::start({
+        let (site, bad_base) = (site.clone(), bad_base.clone());
+        move |path| match path.ends_with("catalog.base.C") && bad_base.load(Ordering::Relaxed) {
+            true => Reply::ok("{}"),
+            false => site.reply(path),
+        }
+    })
+    .await;
+    let (state, server) = start("", Some(&site), &main.url, &[]).await;
+    let repo: RepoName = REPO.parse().unwrap();
+    let repo_dir = state.path().join("repos/omnios%2F151060%2Fcore/catalog");
+    let base_path = || {
+        let dir = fs::read_dir(&repo_dir).unwrap().next().unwrap().unwrap();
+        dir.path().join("catalog.base.C")
+    };
+    let mut damaged = site.base();
+    damaged[5] ^= 1;
+
+    fs::write(base_path(), &damaged).unwrap();
+    server.mirror.refresh(&repo).await.unwrap();
+    assert_eq!(fs::read(base_path()).unwrap(), site.base());
+
+    fs::remove_file(base_path()).unwrap();
+    server.mirror.refresh(&repo).await.unwrap();
+    assert_eq!(fs::read(base_path()).unwrap(), site.base());
+
+    bad_base.store(true, Ordering::Relaxed);
+    let error = server.mirror.refresh(&repo).await.unwrap_err();
+    assert_eq!(server.last_error(), Some(error.to_string()));
+    assert_eq!(fs::read(base_path()).unwrap(), site.base());
+}
+
 #[tokio::test]
 async fn incomplete_catalog_is_not_stored() {
     let old = Site::new(&["a"], &[]);

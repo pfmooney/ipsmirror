@@ -154,7 +154,7 @@ fn act(store: &Store, action: &str) -> Result<()> {
         "replace lost catalog" => {
             let new = new_catalog();
             let attrs = written(store, &new.attrs);
-            let mut catalog = store.new_catalog(&repo, attrs)?.unwrap();
+            let mut catalog = store.new_catalog(&repo, attrs, false)?.unwrap();
             let name = "catalog.base.C".parse().unwrap();
             catalog.add(&name, written(store, &new.base))?;
             fs::remove_dir_all(path(store, "repos/a%2Fb/catalog")).unwrap();

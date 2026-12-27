@@ -457,8 +457,10 @@ impl LiveRepo {
 
     /// Returns the check that is in progress, or a new one. Unless forced, the
     /// last one also counts until the cooldown is over, and the new one only
-    /// asks for changes. Without a stored catalog, there is no cooldown after a
-    /// failure, except for one that only an admin can resolve.
+    /// asks for changes. A forced one also repairs the stored catalog.
+    ///
+    /// Without a stored catalog, there is no cooldown after a failure, except
+    /// for one that only an admin can resolve.
     fn check_catalog(self: &Arc<Self>, force: bool) -> Check {
         let mut last_check = lock(&self.last_check);
         let mut since = None;
@@ -484,7 +486,7 @@ impl LiveRepo {
 
         let repo = self.clone();
         tokio::spawn(async move {
-            let outcome = match repo.update_catalog(since).await {
+            let outcome = match repo.update_catalog(since, force).await {
                 Ok(last_modified) => Outcome::Ok(last_modified),
                 Err(error)
                     if matches!(
@@ -538,11 +540,12 @@ impl LiveRepo {
         }
     }
 
-    /// Fetches the catalog if it has changed.
+    /// Fetches the catalog if it has changed, or in any case if forced.
     #[tracing::instrument(skip_all, fields(repo = %self.repo.name()))]
     async fn update_catalog(
         self: &Arc<Self>,
         since: Option<SystemTime>,
+        force: bool,
     ) -> anyhow::Result<Option<SystemTime>> {
         let has_catalog = self.blocking(Self::has_catalog).await?;
         let size = Size::AtMost(MAX_CATALOG);
@@ -558,7 +561,7 @@ impl LiveRepo {
         let (response, attrs) = self.save(&mut fetch, response, &budget).await?;
         let last_modified = response.last_modified();
         let new = self.blocking(move |live| {
-            let new = live.store.new_catalog(live.repo.name(), attrs);
+            let new = live.store.new_catalog(live.repo.name(), attrs, force);
             judge(response, new)
         });
         let Some(mut catalog) = new.await? else {

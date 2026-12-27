@@ -207,7 +207,7 @@ impl Catalog {
 
     fn put_as(&self, store: &Store, repo: &Repo) -> Result<()> {
         // Nothing is left to do if it is the current one.
-        if let Some(mut new) = store.new_catalog(repo.name(), written(store, &self.attrs))? {
+        if let Some(mut new) = store.new_catalog(repo.name(), written(store, &self.attrs), false)? {
             new.add(
                 &"catalog.base.C".parse().unwrap(),
                 written(store, &self.base),
