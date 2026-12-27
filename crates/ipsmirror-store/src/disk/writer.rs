@@ -81,7 +81,7 @@ impl FileWriter {
         {
             tracing::warn!(
                 path = %self.temp.path().display(),
-                error = &error as &dyn std::error::Error,
+                error = %ips_types::WithCauses(&error),
                 "cannot set modification time"
             );
         }

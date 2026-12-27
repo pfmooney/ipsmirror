@@ -529,13 +529,14 @@ impl LiveRepo {
         match recorded.await {
             Ok(()) | Err(StoreError::RepoChanged(_)) => {}
             Err(error) => {
-                let error = &error as &dyn std::error::Error;
-                tracing::error!(repo = %self.repo.name(), error, "cannot save refresh state");
+                let error = ips_types::WithCauses(&error);
+                tracing::error!(repo = %self.repo.name(), %error, "cannot save refresh state");
             }
         }
     }
 
     /// Fetches the catalog if it has changed.
+    #[tracing::instrument(skip_all, fields(repo = %self.repo.name()))]
     async fn update_catalog(
         self: &Arc<Self>,
         since: Option<SystemTime>,
@@ -608,8 +609,8 @@ impl LiveRepo {
         let missing = match missing.await {
             Ok(missing) => missing,
             Err(error) => {
-                let error = &error as &dyn std::error::Error;
-                tracing::warn!(repo = %self.repo.name(), error, "cannot list missing manifests");
+                let error = ips_types::WithCauses(&error);
+                tracing::warn!(repo = %self.repo.name(), %error, "cannot list missing manifests");
                 return;
             }
         };
@@ -662,6 +663,7 @@ impl LiveRepo {
         Ok(self.blocking(find).await?.is_some())
     }
 
+    #[tracing::instrument(skip_all, fields(repo = %self.repo.name(), fmri = %package.fmri))]
     async fn request_manifest(
         self: &Arc<Self>,
         package: &Package,

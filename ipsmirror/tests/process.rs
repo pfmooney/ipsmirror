@@ -36,18 +36,26 @@ fn run(dir: &Path, args: &[&str]) -> Output {
 fn serve(dir: &Path, args: &[&str], state: &Path) -> Child {
     let mut server = command(dir, args);
     let server = server.stderr(Stdio::piped()).spawn().unwrap();
+    wait_for_socket(state);
+    server
+}
+
+fn wait_for_socket(state: &Path) {
     let start = Instant::now();
     while !state.join("admin/socket").exists() {
         assert!(start.elapsed() < Duration::from_secs(10));
         sleep(Duration::from_millis(5));
     }
-    server
+}
+
+fn terminate(server: &Child) {
+    let pid = server.id().to_string();
+    assert!(Command::new("kill").arg(pid).status().unwrap().success());
 }
 
 /// Stops the server, and returns its log.
 fn stop(server: Child) -> String {
-    let pid = server.id().to_string();
-    assert!(Command::new("kill").arg(pid).status().unwrap().success());
+    terminate(&server);
     let output = server.wait_with_output().unwrap();
     let log = String::from_utf8(output.stderr).unwrap();
     assert!(output.status.success(), "{log}");
@@ -56,7 +64,7 @@ fn stop(server: Child) -> String {
 
 #[test]
 fn start_and_stop() {
-    let dir = configured("");
+    let dir = configured("log_format = \"json\"\ntrace_file = \"/dev/null\"\n");
     let dir = dir.path();
     let state = dir.join("state");
     let server = serve(dir, &["serve"], &state);
@@ -70,9 +78,55 @@ fn start_and_stop() {
     assert_eq!(list.stdout, b"a http://main\n");
 
     let log = stop(server);
-    assert!(log.contains("listening"), "{log}");
+    let lines = log.lines().map(serde_json::from_str::<serde_json::Value>);
+    let lines: Vec<_> = lines.collect::<Result<_, _>>().unwrap();
+    assert!(lines.iter().any(|line| line["message"] == "listening"));
     assert!(!state.join("admin/socket").exists());
     assert!(!run(dir, &["status"]).status.success());
+}
+
+#[test]
+fn trace_in_state_dir() {
+    let dir = configured("log_filter = \"trace\"\n");
+    let dir = dir.path();
+    let state = dir.join("state");
+    let trace = state.join("trace.json");
+    let config = fs::read_to_string(dir.join("config")).unwrap();
+    fs::write(
+        dir.join("config"),
+        format!("{config}trace_file = {trace:?}\n"),
+    )
+    .unwrap();
+
+    // The state directory is new at first, and then has the last trace.
+    for _ in 0..2 {
+        let server = serve(dir, &["serve"], &state);
+        // The trace is buffered.
+        let start = Instant::now();
+        while fs::metadata(&trace).unwrap().len() == 0 {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            assert!(run(dir, &["status"]).status.success());
+        }
+        let before = fs::read(&trace).unwrap();
+        assert!(!run(dir, &["serve"]).status.success());
+        assert!(fs::read(&trace).unwrap().starts_with(&before));
+        stop(server);
+        let after = fs::read(&trace).unwrap();
+        assert!(after.starts_with(&before));
+        let entries: Vec<serde_json::Value> = serde_json::from_slice(&after).unwrap();
+        assert!(entries.iter().any(|entry| entry["name"] == "listening"));
+    }
+}
+
+#[test]
+fn trace_is_optional() {
+    let dir = configured("trace_file = \"/dev/null/trace\"\n");
+    let server = serve(dir.path(), &["serve"], &dir.path().join("state"));
+    let log = stop(server);
+    assert!(
+        log.contains("cannot create trace file /dev/null/trace"),
+        "{log}"
+    );
 }
 
 #[test]
@@ -97,4 +151,40 @@ fn errors_name_each_cause_once() {
     let output = run(dir.path(), &["serve"]);
     let error = String::from_utf8(output.stderr).unwrap();
     assert_eq!(error.matches("os error").count(), 1, "{error}");
+}
+
+#[test]
+fn log_formats() {
+    for (format, expected) in [
+        ("text", "listening address=127.0.0.1:"),
+        ("logfmt", "message=listening address=127.0.0.1:"),
+        ("json", r#""message":"listening","address":"127.0.0.1:"#),
+    ] {
+        let dir = configured(&format!("log_format = {format:?}\n"));
+        let server = serve(dir.path(), &["serve"], &dir.path().join("state"));
+        let log = stop(server);
+        assert!(log.contains(expected), "{log}");
+    }
+}
+
+/// Panics would end the server.
+#[test]
+#[cfg(target_os = "linux")]
+fn full_disk_does_not_prevent_logging() {
+    for format in ["text", "logfmt", "json"] {
+        let settings = format!(
+            "log_format = {format:?}\ntrace_file = \"/dev/full\"\nlog_filter = \"trace\"\n"
+        );
+        let dir = configured(&settings);
+        let dir = dir.path();
+        let full = fs::File::create("/dev/full").unwrap();
+        let mut server = command(dir, &["serve"]).stderr(full).spawn().unwrap();
+        wait_for_socket(&dir.join("state"));
+        for _ in 0..20 {
+            let status = run(dir, &["status"]);
+            assert!(status.status.success(), "{format}: {status:?}");
+        }
+        terminate(&server);
+        assert!(server.wait().unwrap().success(), "{format}");
+    }
 }

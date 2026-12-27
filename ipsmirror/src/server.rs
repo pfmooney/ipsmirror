@@ -96,12 +96,16 @@ async fn log_request(
     request: Request,
     next: Next,
 ) -> Response {
+    use tracing::Instrument as _;
+
     let start = Instant::now();
     let method = request.method().clone();
     let uri = request.uri().to_string();
-    let response = next.run(request).await;
+    let span = tracing::info_span!("http_request", %client, %method, ?uri);
+    let response = next.run(request).instrument(span.clone()).await;
     let status = response.status().as_u16();
-    tracing::info!(%client, %method, ?uri, status, elapsed = ?start.elapsed(), "request");
+    let _entered = span.enter();
+    tracing::info!(status, elapsed = ?start.elapsed(), "request");
     response
 }
 
@@ -314,8 +318,8 @@ async fn search(mirror: &Mirror, repo: &LiveRepo, query: String) -> Response {
         Err(FetchError::RequestPath(_)) => StatusCode::BAD_REQUEST.into_response(),
         Err(error) => {
             if !matches!(error, FetchError::NoSource(_)) {
-                let error = &error as &dyn std::error::Error;
-                tracing::warn!(error, "cannot search");
+                let error = ips_types::WithCauses(&error);
+                tracing::warn!(%error, "cannot search");
             }
             StatusCode::SERVICE_UNAVAILABLE.into_response()
         }

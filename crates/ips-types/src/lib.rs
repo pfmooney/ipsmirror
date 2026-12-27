@@ -4,11 +4,13 @@
 
 //! Core IPS types: package names, versions, and hashes
 
+mod causes;
 mod fmri;
 mod hash;
 mod timestamp;
 mod version;
 
+pub use causes::WithCauses;
 pub use fmri::{Fmri, FmriError, is_valid_publisher};
 pub use hash::{ContentHash, Digest, HashAlgorithm, HashError, Hasher};
 pub use timestamp::{Timestamp, TimestampError};

@@ -68,7 +68,7 @@ impl Disk {
                     remove_or_warn(path);
                 }),
             Err(error) => tracing::warn!(
-                error = &error as &dyn std::error::Error,
+                error = %ips_types::WithCauses(&error),
                 "cannot remove old catalogs"
             ),
         }

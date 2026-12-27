@@ -27,6 +27,7 @@ tokio = { workspace = true, features = ["fs", "macros", "net", "rt-multi-thread"
 tokio-util = { workspace = true, features = ["io", "rt"] }
 toml.workspace = true
 tracing.workspace = true
+tracing-logfmt.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]

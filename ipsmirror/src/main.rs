@@ -9,6 +9,7 @@ mod api;
 mod cli;
 mod config;
 mod download;
+mod logging;
 mod mirror;
 mod path;
 mod server;
@@ -71,10 +72,19 @@ fn run(cli: Cli) -> anyhow::Result<()> {
 }
 
 async fn serve(config: Config) -> anyhow::Result<()> {
-    tracing_subscriber::fmt().with_writer(io::stderr).init();
-
+    let logging = logging::init(config.log_format, &config.log_filter)?;
     let store = Store::open(&config.state_dir, config.check_sha2)
         .context("cannot open the state directory")?;
+    // Not earlier: it may be in the state directory, which has to be empty at
+    // first, and it may belong to a server that is still running.
+    if let Some(path) = &config.trace_file
+        && let Err(error) = logging.trace_to(path)
+    {
+        tracing::warn!(
+            error = format_args!("{error:#}"),
+            "continuing without a trace"
+        );
+    }
 
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;

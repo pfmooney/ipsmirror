@@ -8,6 +8,7 @@ use std::num::NonZeroU16;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
+use ips_types::WithCauses;
 use reqwest::{StatusCode, Url};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
@@ -232,9 +233,9 @@ impl Source {
     /// Only the first failure after a success is worth a warning.
     fn log_failure(&self, previous: Duration, error: &(dyn std::error::Error + 'static)) {
         if previous.is_zero() {
-            warn!(source = self.base, error, "source failed");
+            warn!(source = self.base, error = %WithCauses(error), "source failed");
         } else {
-            debug!(source = self.base, error, "source failed");
+            debug!(source = self.base, error = %WithCauses(error), "source failed");
         }
     }
 
@@ -279,7 +280,7 @@ impl Source {
         if !self.down.send_if_modified(|down| !replace(down, true)) {
             return self.log_failure(delay, error);
         }
-        warn!(source = self.base, error, "source is down");
+        warn!(source = self.base, error = %WithCauses(error), "source is down");
         tokio::spawn(probe(
             Arc::downgrade(self),
             self.down.subscribe(),

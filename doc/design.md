@@ -205,7 +205,7 @@ Each file is checked again in the transaction that removes it. If some cannot be
 deleted from disk, the error says how many of those removed are left.
 Manifests are not pruned, as those in the catalog would be fetched again.
 
-## Failures
+## Failures and logging
 
 A panic ends the process (`panic = "abort"`), and SMF or another supervisor starts
 it again. Nothing tries to go on after one: it is a bug, and the store has to cope
@@ -213,7 +213,16 @@ with being killed anyway. A signal lets requests finish for a limited time, and 
 second one ends the server at once.
 
 Error messages do not contain their cause, but have it as their source. Whoever
-shows an error adds the causes, so that each appears once.
+shows an error adds the causes, so that each appears once. Logs do this with
+`WithCauses`, as most log formats would drop them.
+
+Logs go to stderr, as text, logfmt or JSON (`log_format`). `log_filter` selects
+what is logged, and `RUST_LOG` overrides it. Requests are spans, so that their
+details are also part of the events they lead to. With `trace_file`, the same spans
+and events are also written to a file for Perfetto. It is for debugging only: it grows
+without limit, and is replaced with each start, once the state directory is open and
+thus not in use by another server. If logs or traces cannot be written, the server
+goes on without them.
 
 ## Technology
 

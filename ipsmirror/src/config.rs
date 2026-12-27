@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, ensure};
 use serde::Deserialize;
 
+use crate::logging::{LogFormat, validate_filter};
+
 /// Settings of the server itself. Repositories are in the database.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -39,6 +41,15 @@ pub struct Config {
     /// known catalog. They give up on their own after 30 seconds.
     #[serde(default = "refresh_timeout")]
     pub refresh_timeout: u32,
+    /// Output format for stderr logs: `text`, `logfmt`, or `json`.
+    #[serde(default)]
+    pub log_format: LogFormat,
+    /// Default tracing filter (e.g. `info`, `ipsmirror=debug,warn`).
+    /// Overridden by `RUST_LOG` when set.
+    #[serde(default = "default_log_filter")]
+    pub log_filter: String,
+    /// Optional path to write Perfetto/Chrome Trace Event JSON spans and events.
+    pub trace_file: Option<PathBuf>,
 }
 
 impl Config {
@@ -64,8 +75,13 @@ impl Config {
             self.max_requests,
             self.max_requests_per_source
         );
+        validate_filter(&self.log_filter)?;
         Ok(())
     }
+}
+
+fn default_log_filter() -> String {
+    "info".to_owned()
 }
 
 fn enabled() -> bool {
@@ -121,6 +137,14 @@ mod tests {
             (
                 "listen = \"[::1]:8080\"\nstate_dir = \"/state\"\nmax_requests = 4\n",
                 "`max_requests`",
+            ),
+            (
+                "listen = \"[::1]:8080\"\nstate_dir = \"/state\"\nlog_format = \"xml\"\n",
+                "log_format",
+            ),
+            (
+                "listen = \"[::1]:8080\"\nstate_dir = \"/state\"\nlog_filter = \"[bad\"\n",
+                "log_filter",
             ),
         ] {
             let error = format!("{:#}", read(text).unwrap_err());

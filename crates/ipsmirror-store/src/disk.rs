@@ -381,7 +381,7 @@ fn remove(path: &Path) -> Result<()> {
 fn remove_or_warn(path: &Path) -> bool {
     let removed = remove(path).inspect_err(|error| {
         tracing::warn!(
-            error = error as &dyn std::error::Error,
+            error = %ips_types::WithCauses(error),
             "cannot remove unused file"
         );
     });

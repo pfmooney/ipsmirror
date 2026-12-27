@@ -40,7 +40,8 @@ tokio = "1"
 tokio-util = "0.7"
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
+tracing-logfmt = "0.3.7"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "json"] }
 
 # A panic is a bug that may leave anything in an unknown state. The store copes
 # with being killed, and the server is to be restarted by its supervisor. Tests

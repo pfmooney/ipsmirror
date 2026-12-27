@@ -89,7 +89,7 @@ impl Database {
             // read-only query if updating `accessed` fails.
             Err(error) => {
                 tracing::warn!(
-                    error = &error as &dyn std::error::Error,
+                    error = %ips_types::WithCauses(&error),
                     "cannot save access time"
                 );
                 conn.prepare_cached("SELECT 1 FROM file WHERE id = ?")

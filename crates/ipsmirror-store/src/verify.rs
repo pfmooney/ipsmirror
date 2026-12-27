@@ -285,7 +285,7 @@ pub(crate) fn check_catalog_file(
         package
             .inspect_err(|error| {
                 tracing::warn!(
-                    error = error as &dyn std::error::Error,
+                    error = %ips_types::WithCauses(error),
                     "ignoring invalid catalog entry"
                 )
             })

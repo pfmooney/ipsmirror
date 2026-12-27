@@ -230,7 +230,7 @@ fn insert_payloads(
             Ok(payload) => payload,
             Err(error) => {
                 tracing::warn!(
-                    error = &error as &dyn std::error::Error,
+                    error = %ips_types::WithCauses(&error),
                     "ignoring invalid file reference in manifest"
                 );
                 continue;

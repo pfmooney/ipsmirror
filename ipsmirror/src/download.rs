@@ -67,6 +67,7 @@ impl Attempt {
 impl LiveRepo {
     /// Fetches and stores a file, from one source after the other until one has
     /// sent the right content.
+    #[tracing::instrument(skip_all, fields(repo = %self.repo.name(), %name))]
     pub(crate) async fn download(
         self: &Arc<Self>,
         name: &ContentHash,
