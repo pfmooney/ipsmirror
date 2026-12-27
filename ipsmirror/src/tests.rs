@@ -1,0 +1,459 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Tests with a real server, whose store has a part of a real repository.
+
+use std::fs;
+use std::io::Write as _;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, UNIX_EPOCH};
+
+use ips_catalog::CatalogPart;
+use ips_types::{HashAlgorithm, Hasher};
+use ipsmirror_store::{Document, RepoName, Sources, Store};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
+use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::Instant;
+
+use crate::server::{self, SHUTDOWN_TIMEOUT};
+
+const REPO: &str = "omnios/151060/core";
+const BASE: &[u8] = include_bytes!("../../crates/ips-catalog/tests/data/catalog.base.C");
+const MANIFEST: &[u8] = include_bytes!("../../crates/ips-manifest/tests/data/release-name.p5m");
+const MANIFEST_PATH: &str = "manifest/0/release%2Fname@0.5.11%2C5.11-151060.8%3A20261218T185023Z";
+const FILE: &[u8] = include_bytes!("../tests/data/47c99df2ece1b3540639738b089e775f3c4e1d65");
+const FILE_PATH: &str = "file/1/47c99df2ece1b3540639738b089e775f3c4e1d65";
+const MODIFIED: &str = "Sun, 20 Dec 2026 22:44:29 GMT";
+
+const MODIFIED_SECONDS: u64 = 1_797_806_669;
+
+fn document(content: &[u8], modified: u64) -> Document<'_> {
+    Document {
+        content,
+        last_modified: Some(UNIX_EPOCH + Duration::from_secs(modified)),
+    }
+}
+
+/// Adds a signature, as catalog files need it.
+fn sign(content: Value) -> Vec<u8> {
+    let content = content.to_string();
+    let mut hasher = Hasher::new(HashAlgorithm::Sha1);
+    hasher.update(content.as_bytes());
+    hasher.update(b"\n");
+    let signature = hasher.finish();
+    let content = content.strip_suffix('}').unwrap();
+    let signature = signature.value();
+    format!(r#"{content},"_SIGNATURE":{{"sha-1":"{signature}"}}}}"#).into_bytes()
+}
+
+/// A `catalog.attrs` that lists only the base part.
+fn attrs(base: &[u8]) -> Vec<u8> {
+    let base = ips_catalog::verify(base, None).unwrap();
+    sign(json!({
+        "parts": {"catalog.base.C": {"signature-sha-1": base.value().as_str()}},
+        "updates": {},
+        "version": 1,
+    }))
+}
+
+fn add_repo(store: &Store, name: &str) -> RepoName {
+    let repo = name.parse().unwrap();
+    let sources = Sources {
+        main: "http://main.example".to_owned(),
+        mirrors: ["http://mirror.example".to_owned()].into(),
+    };
+    store.db().add_repo(&repo, &sources).unwrap();
+    repo
+}
+
+fn put_catalog(store: &Store, repo: &RepoName, base: &[u8], modified: u64) {
+    let part = ("catalog.base.C".parse().unwrap(), document(base, modified));
+    store
+        .put_catalog(repo, document(&attrs(base), modified), [part])
+        .unwrap();
+}
+
+/// Adds the catalog, one manifest, and one of its two files.
+fn fill(store: &Store, repo: &RepoName) {
+    put_catalog(store, repo, BASE, MODIFIED_SECONDS);
+    let part = CatalogPart::parse(BASE).unwrap();
+    let package = part
+        .packages()
+        .map(Result::unwrap)
+        .filter(|package| package.fmri.stem() == "release/name")
+        .last()
+        .unwrap();
+    store
+        .put_manifest(repo, &package, document(MANIFEST, MODIFIED_SECONDS))
+        .unwrap();
+    let name = FILE_PATH.rsplit('/').next().unwrap().parse().unwrap();
+    let mut writer = store.new_file(repo, &name).unwrap();
+    writer.write_all(FILE).unwrap();
+    store.commit_file(writer).unwrap();
+}
+
+struct TestServer {
+    store: Arc<Store>,
+    address: SocketAddr,
+    shutdown: oneshot::Sender<()>,
+    task: JoinHandle<()>,
+}
+
+impl TestServer {
+    async fn start(state: &Path) -> Self {
+        let store = Arc::new(Store::open(state, true).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (shutdown, stopped) = oneshot::channel();
+        let task = tokio::spawn(server::run(store.clone(), listener, async {
+            let _ = stopped.await;
+        }));
+        Self {
+            store,
+            address,
+            shutdown,
+            task,
+        }
+    }
+
+    /// Serves `REPO`, and `omnios` without content.
+    async fn new() -> (TempDir, Self) {
+        let state = tempfile::tempdir().unwrap();
+        let server = Self::start(state.path()).await;
+        fill(&server.store, &add_repo(&server.store, REPO));
+        add_repo(&server.store, "omnios");
+        (state, server)
+    }
+
+    async fn stop(self) {
+        self.shutdown.send(()).unwrap();
+        self.task.await.unwrap();
+    }
+
+    async fn connect(&self) -> TcpStream {
+        TcpStream::connect(self.address).await.unwrap()
+    }
+
+    async fn request(&self, method: &str, path: &str, headers: &str) -> Reply {
+        let mut connection = self.connect().await;
+        send(&mut connection, method, path, headers).await;
+        Reply::read(&mut connection, method == "HEAD").await
+    }
+
+    /// Requests something from `REPO`.
+    async fn get(&self, path: &str) -> Reply {
+        self.request("GET", &format!("/repo/{REPO}/{path}"), "")
+            .await
+    }
+
+    async fn status(&self, path: &str) -> u16 {
+        self.request("GET", path, "").await.status
+    }
+}
+
+async fn send(connection: &mut TcpStream, method: &str, path: &str, headers: &str) {
+    let request = format!("{method} {path} HTTP/1.1\r\nHost: test\r\n{headers}\r\n");
+    connection.write_all(request.as_bytes()).await.unwrap();
+}
+
+#[derive(Debug, PartialEq)]
+struct Reply {
+    status: u16,
+    head: String,
+    body: Vec<u8>,
+}
+
+impl Reply {
+    async fn read(connection: &mut TcpStream, is_head: bool) -> Self {
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(connection.read_u8().await.unwrap());
+        }
+        let mut reply = Self {
+            status: str::from_utf8(&head[9..12]).unwrap().parse().unwrap(),
+            head: String::from_utf8(head).unwrap(),
+            body: Vec::new(),
+        };
+        if !is_head && reply.status != 304 {
+            let size = reply.header("content-length").unwrap().parse().unwrap();
+            reply.body.resize(size, 0);
+            connection.read_exact(&mut reply.body).await.unwrap();
+        }
+        reply
+    }
+
+    fn header(&self, name: &str) -> Option<&str> {
+        self.head
+            .lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix(": "))
+    }
+}
+
+#[tokio::test]
+async fn stored_files() {
+    let (_state, server) = TestServer::new().await;
+    let attrs = attrs(BASE);
+    let text = "text/plain; charset=utf-8";
+    for (path, content, content_type) in [
+        ("catalog/1/catalog.attrs", &*attrs, text),
+        ("catalog/1/catalog.base.C", BASE, text),
+        (MANIFEST_PATH, MANIFEST, text),
+        (&MANIFEST_PATH.replace("/0/", "/1/"), MANIFEST, text),
+        (FILE_PATH, FILE, "application/data"),
+        (&FILE_PATH.replace("/1/", "/0/"), FILE, "application/data"),
+    ] {
+        for path in [path.to_owned(), format!("omnios/{path}")] {
+            let reply = server.get(&path).await;
+            assert_eq!(reply.status, 200, "{path}");
+            assert!(reply.body == content, "{path}");
+            assert_eq!(reply.header("content-type"), Some(content_type));
+            assert_eq!(reply.header("content-encoding"), None);
+            let cache_control = reply.header("cache-control").unwrap();
+            assert!(cache_control.contains("no-transform"));
+            let modified = reply.header("last-modified").unwrap();
+            assert!(modified == MODIFIED || content == FILE);
+
+            let path = format!("/repo/{REPO}/{path}");
+            let head = server.request("HEAD", &path, "").await;
+            assert_eq!(head.status, 200);
+            for name in ["content-length", "content-type", "last-modified"] {
+                assert_eq!(head.header(name), reply.header(name));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn conditional_requests() {
+    let (_state, server) = TestServer::new().await;
+    let path = format!("/repo/{REPO}/catalog/1/catalog.base.C");
+    for (since, status) in [
+        (MODIFIED, 304),
+        ("Sun, 20 Dec 2026 22:44:30 GMT", 200),
+        ("yesterday", 200),
+    ] {
+        let header = format!("If-Modified-Since: {since}\r\n");
+        for method in ["GET", "HEAD"] {
+            let reply = server.request(method, &path, &header).await;
+            assert_eq!(reply.status, status, "{since}");
+            assert_eq!(reply.header("last-modified"), Some(MODIFIED));
+        }
+    }
+
+    // The source went back to an older catalog.
+    let repo = REPO.parse().unwrap();
+    put_catalog(&server.store, &repo, BASE, MODIFIED_SECONDS - 1);
+    let header = format!("If-Modified-Since: {MODIFIED}\r\n");
+    let reply = server.request("GET", &path, &header).await;
+    assert_eq!(reply.status, 200);
+    let modified = reply.header("last-modified");
+    assert_eq!(modified, Some("Sun, 20 Dec 2026 22:44:28 GMT"));
+}
+
+#[tokio::test]
+async fn generated_documents() {
+    let (_state, server) = TestServer::new().await;
+    let versions = server.get("versions/0/").await;
+    assert!(versions.body.starts_with(b"pkg-server ipsmirror/"));
+    assert_eq!(server.get("omnios/versions/0").await.body, versions.body);
+
+    let publisher = json!({"alias": null, "name": "omnios", "packages": [], "repositories": []});
+    let publishers = json!({"packages": [], "publishers": [publisher], "version": 1});
+    let status = json!({
+        "repository": {"publishers": {"omnios": {"status": "online"}}, "status": "online"},
+        "version": 1,
+    });
+    for (path, content_type, expected) in [
+        ("publisher/0/", "application/vnd.pkg5.info", &publishers),
+        ("publisher/1", "application/vnd.pkg5.info", &publishers),
+        ("status/0", "application/json; charset=utf-8", &status),
+    ] {
+        for path in [path.to_owned(), format!("omnios/{path}")] {
+            let reply = server.get(&path).await;
+            assert_eq!(
+                (reply.status, reply.header("content-type")),
+                (200, Some(content_type))
+            );
+            let body: Value = serde_json::from_slice(&reply.body).unwrap();
+            assert_eq!(body, *expected);
+        }
+    }
+
+    // The other repository has no catalog.
+    assert_eq!(server.status("/repo/omnios/publisher/0/").await, 404);
+    assert_eq!(server.status("/repo/omnios/status/0").await, 200);
+}
+
+#[tokio::test]
+async fn several_publishers() {
+    let (_state, server) = TestServer::new().await;
+    let packages = json!({"x": [{"version": "1,5.11"}]});
+    let base = sign(json!({"one": packages, "two": packages}));
+    let repo = REPO.parse().unwrap();
+    put_catalog(&server.store, &repo, &base, MODIFIED_SECONDS);
+    for (path, expected) in [
+        ("publisher/0/", &["one", "two"][..]),
+        ("one/publisher/0/", &["one"]),
+        ("two/publisher/1/", &["two"]),
+    ] {
+        let reply = server.get(path).await;
+        let info: Value = serde_json::from_slice(&reply.body).unwrap();
+        let publishers = info["publishers"].as_array().unwrap();
+        let names: Vec<_> = publishers.iter().map(|p| &p["name"]).collect();
+        assert_eq!(names, expected, "{path}");
+    }
+    assert_eq!(server.get("omnios/publisher/0/").await.status, 404);
+}
+
+#[tokio::test]
+async fn empty_catalog() {
+    let (_state, server) = TestServer::new().await;
+    let base = sign(json!({"omnios": {}}));
+    let repo = REPO.parse().unwrap();
+    put_catalog(&server.store, &repo, &base, MODIFIED_SECONDS);
+    for path in [
+        "catalog/1/catalog.base.C",
+        "omnios/catalog/1/catalog.base.C",
+    ] {
+        let reply = server.get(path).await;
+        assert_eq!((reply.status, reply.body), (200, base.clone()));
+    }
+}
+
+#[tokio::test]
+async fn repos_change_while_serving() {
+    let state = tempfile::tempdir().unwrap();
+    let server = TestServer::start(state.path()).await;
+    assert_eq!(server.get("versions/0/").await.status, 404);
+    let repo = add_repo(&server.store, REPO);
+    assert_eq!(server.get("versions/0/").await.status, 200);
+    fill(&server.store, &repo);
+    assert_eq!(server.get(FILE_PATH).await.status, 200);
+    server.store.remove_repo(&repo).unwrap();
+    for path in ["versions/0/", "catalog/1/catalog.attrs", FILE_PATH] {
+        assert_eq!(server.get(path).await.status, 404);
+    }
+}
+
+#[tokio::test]
+async fn not_available() {
+    let (_state, server) = TestServer::new().await;
+    for path in [
+        // Known from a manifest and the catalog, but not stored
+        "file/1/6e779d3fbc2fb8c609481e129b46bbbf131a5bb9",
+        "manifest/0/compress%2Fgzip@1.15%2C5.11-151060.0%3A20261022T123735Z",
+        // Unknown
+        "file/1/0000000000000000000000000000000000000000",
+        "manifest/0/x@1",
+        "catalog/1/catalog.summary.C",
+        "catalog/1/",
+        // Another publisher
+        "other/publisher/0",
+        &format!("other/{MANIFEST_PATH}"),
+        // Hostile
+        "catalog/1/../catalog.attrs",
+        "catalog/1/..%2F..%2F..%2Fstate.db",
+        "catalog/1/../../../../state.db",
+        &"x/".repeat(10_000),
+    ] {
+        let reply = server.get(path).await;
+        assert_eq!((reply.status, reply.body.len()), (404, 0), "{path}");
+    }
+    for path in [
+        "/",
+        "/repo/unknown/versions/0",
+        &format!("/repo/omnios/{FILE_PATH}"),
+    ] {
+        assert_eq!(server.status(path).await, 404, "{path}");
+    }
+    let path = format!("/repo/{REPO}/{FILE_PATH}");
+    assert_eq!(server.request("POST", &path, "").await.status, 405);
+}
+
+#[tokio::test]
+async fn errors_have_no_details() {
+    let (state, server) = TestServer::new().await;
+    let path = "repos/omnios%2F151060%2Fcore/catalog/1/catalog.base.C";
+    let path = state.path().join(path);
+    fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(&path, &path).unwrap();
+    let reply = server.get("catalog/1/catalog.base.C").await;
+    assert_eq!((reply.status, reply.body.len()), (500, 0));
+}
+
+#[tokio::test]
+async fn restart() {
+    let (state, server) = TestServer::new().await;
+    let paths = [
+        "publisher/0/",
+        "status/0",
+        "catalog/1/catalog.attrs",
+        MANIFEST_PATH,
+        FILE_PATH,
+    ];
+    let mut before = Vec::new();
+    for path in paths {
+        before.push(server.get(path).await.body);
+    }
+    server.stop().await;
+
+    let server = TestServer::start(state.path()).await;
+    for (path, before) in paths.iter().zip(before) {
+        assert!(server.get(path).await.body == before, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn parallel_persistent_connections() {
+    let (_state, server) = TestServer::new().await;
+    let mut clients = JoinSet::new();
+    for _ in 0..20 {
+        let mut connection = server.connect().await;
+        clients.spawn(async move {
+            for (path, content) in [("catalog/1/catalog.base.C", BASE), (FILE_PATH, FILE)].repeat(5)
+            {
+                send(&mut connection, "GET", &format!("/repo/{REPO}/{path}"), "").await;
+                assert!(Reply::read(&mut connection, false).await.body == content);
+            }
+        });
+    }
+    clients.join_all().await;
+}
+
+#[tokio::test]
+async fn shutdown_lets_requests_finish() {
+    let (_state, server) = TestServer::new().await;
+    let _idle = server.connect().await;
+    let mut connection = server.connect().await;
+    let path = format!("/repo/{REPO}/catalog/1/catalog.base.C");
+    send(&mut connection, "GET", &path, "").await;
+    let first = connection.read_u8().await.unwrap();
+    let address = server.address;
+    server.shutdown.send(()).unwrap();
+
+    let mut reply = vec![first];
+    connection.read_to_end(&mut reply).await.unwrap();
+    assert!(reply.ends_with(BASE));
+    server.task.await.unwrap();
+    assert!(TcpStream::connect(address).await.is_err());
+}
+
+/// The paused clock advances when there is nothing else to do.
+#[tokio::test(start_paused = true)]
+async fn shutdown_does_not_wait_forever() {
+    let (_state, server) = TestServer::new().await;
+    let mut connection = server.connect().await;
+    connection.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+    // The server has accepted the other connection once this is answered.
+    assert_eq!(server.status("/").await, 404);
+    let start = Instant::now();
+    server.stop().await;
+    assert!(start.elapsed() >= SHUTDOWN_TIMEOUT);
+}

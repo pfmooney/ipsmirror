@@ -7,9 +7,26 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-[[bin]]
-name = "ipsmirror"
-test = false
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+futures-util.workspace = true
+httpdate.workspace = true
+ips-types.workspace = true
+ipsmirror-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+socket2.workspace = true
+tokio = { workspace = true, features = ["fs", "macros", "net", "rt-multi-thread", "signal", "time"] }
+tokio-util = { workspace = true, features = ["io"] }
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+ips-catalog.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "test-util"] }
 
 [lints]
 workspace = true

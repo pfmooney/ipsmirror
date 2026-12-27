@@ -4,4 +4,46 @@
 
 //! Caching mirror server for IPS package repositories
 
-fn main() {}
+mod config;
+mod path;
+mod server;
+#[cfg(test)]
+mod tests;
+
+use std::sync::Arc;
+use std::{env, io};
+
+use anyhow::{Context, bail};
+use ipsmirror_store::Store;
+use tokio::net::TcpListener;
+use tokio::signal::unix::{SignalKind, signal};
+
+use config::Config;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    let [config] = &args[..] else {
+        bail!("usage: ipsmirror <configuration file>");
+    };
+    tracing_subscriber::fmt().with_writer(io::stderr).init();
+
+    let config = Config::read(config.as_ref())?;
+    let store = Store::open(&config.state_dir, config.check_sha2)
+        .context("cannot open the state directory")?;
+
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    let shutdown = async move {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+        }
+    };
+    let listener = TcpListener::bind(config.listen)
+        .await
+        .with_context(|| format!("cannot listen on {}", config.listen))?;
+    tracing::info!(address = %config.listen, "listening");
+    server::run(Arc::new(store), listener, shutdown).await;
+    Ok(())
+}
