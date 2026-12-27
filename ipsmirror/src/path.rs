@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use ips_types::{ContentHash, Fmri};
+use ips_types::{ContentHash, Fmri, is_valid_publisher};
 use ipsmirror_store::RepoName;
 
 /// The response to `versions/0`, which lists what [`Endpoint::parse`] accepts.
@@ -56,10 +56,16 @@ impl Target {
                 Some((repo, publisher, endpoint))
             })
             .max_by_key(|(repo, ..)| repo.as_str().len())
-            .map(|(repo, publisher, endpoint)| Self {
-                repo: repo.clone(),
-                publisher: publisher.map(str::to_owned),
-                endpoint,
+            .map(|(repo, publisher, endpoint)| {
+                let publisher = publisher.map(str::to_owned).or_else(|| match &endpoint {
+                    Endpoint::Manifest(fmri) => fmri.publisher().map(str::to_owned),
+                    _ => None,
+                });
+                Self {
+                    repo: repo.clone(),
+                    publisher,
+                    endpoint,
+                }
             })
     }
 }
@@ -69,6 +75,9 @@ fn parse_rest(rest: &str) -> Option<(Option<&str>, Endpoint)> {
         return Some((None, endpoint));
     }
     let (publisher, rest) = rest.split_once('/')?;
+    if !is_valid_publisher(publisher) {
+        return None;
+    }
     Some((Some(publisher), Endpoint::parse(rest, Some(publisher))?))
 }
 
@@ -85,7 +94,12 @@ impl Endpoint {
             ("manifest", "0" | "1", fmri) => {
                 let fmri = Fmri::from_url_segment(fmri).ok()?;
                 let version = fmri.version()?.clone();
-                Self::Manifest(Fmri::new(publisher, fmri.stem(), Some(version)).ok()?)
+                let effective_publisher = match (publisher, fmri.publisher()) {
+                    (Some(path_pub), Some(fmri_pub)) if path_pub != fmri_pub => return None,
+                    (Some(p), _) | (None, Some(p)) => Some(p),
+                    (None, None) => None,
+                };
+                Self::Manifest(Fmri::new(effective_publisher, fmri.stem(), Some(version)).ok()?)
             }
             ("file", "0" | "1", hash) => Self::File(hash.parse().ok()?),
             ("search", "1", query) => Self::Search(format!("1/{query}")),
@@ -207,8 +221,32 @@ mod tests {
             "/repo/a/manifest/0/x%00@1",
             "/repo/a/manifest/0/x%ff@1",
             "/repo/a/../manifest/0/x@1",
+            "/repo/a//versions/0",
+            "/repo/a//status/0",
+            "/repo/a//catalog/1/catalog.attrs",
+            "/repo/a/bad!pub/versions/0",
+            "/repo/a/.hidden/versions/0",
+            "/repo/a/pub/manifest/0/pkg%3A%2F%2Fother%2Fx@1",
         ] {
             assert_eq!(parse(path), None, "{path}");
         }
+    }
+
+    #[test]
+    fn embedded_manifest_publisher_is_preserved() {
+        let (_, publisher, endpoint) = parse("/repo/a/manifest/0/pkg%3A%2F%2Fother%2Fx@1").unwrap();
+        assert_eq!(publisher.as_deref(), Some("other"));
+        assert_eq!(
+            endpoint,
+            Endpoint::Manifest("pkg://other/x@1".parse().unwrap())
+        );
+
+        let (_, publisher, endpoint) =
+            parse("/repo/a/pub/manifest/0/pkg%3A%2F%2Fpub%2Fx@1").unwrap();
+        assert_eq!(publisher.as_deref(), Some("pub"));
+        assert_eq!(
+            endpoint,
+            Endpoint::Manifest("pkg://pub/x@1".parse().unwrap())
+        );
     }
 }

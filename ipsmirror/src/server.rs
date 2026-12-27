@@ -5,17 +5,19 @@
 use std::fs::File;
 use std::io;
 use std::net::SocketAddr;
+use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::Context;
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::header::{
-    CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, IF_MODIFIED_SINCE, LAST_MODIFIED,
+    CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH,
+    LAST_MODIFIED,
 };
-use axum::http::{HeaderMap, StatusCode, Uri, Version};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, Version};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -23,7 +25,7 @@ use axum::serve::ListenerExt;
 use futures_util::TryStreamExt;
 use ips_types::Fmri;
 use ipsmirror_fetch::Error as FetchError;
-use ipsmirror_store::Error;
+use ipsmirror_store::{Error, FileLookup};
 use serde_json::{Map, json};
 use socket2::{SockRef, TcpKeepalive};
 use tokio::net::TcpListener;
@@ -49,7 +51,7 @@ pub async fn run(
     mirror: Arc<Mirror>,
     listener: TcpListener,
     shutdown: impl Future<Output = ()> + Send + 'static,
-) {
+) -> io::Result<()> {
     let router = Router::new()
         .route("/repo/{*path}", get(serve))
         .layer(middleware::from_fn(log_request))
@@ -81,8 +83,11 @@ pub async fn run(
         tokio::time::sleep(SHUTDOWN_TIMEOUT).await;
     };
     tokio::select! {
-        _ = serve => {}
-        () = timeout => tracing::warn!("aborting unfinished requests"),
+        result = serve => result,
+        () = timeout => {
+            tracing::warn!("aborting unfinished requests");
+            Ok(())
+        }
     }
 }
 
@@ -102,11 +107,12 @@ async fn log_request(
 
 async fn serve(
     State(mirror): State<Arc<Mirror>>,
+    method: Method,
     uri: Uri,
     version: Version,
     headers: HeaderMap,
 ) -> Response {
-    match respond(&mirror, &uri, version, &headers).await {
+    match respond(&mirror, &method, &uri, version, &headers).await {
         Ok(response) => response,
         // The repository was removed meanwhile.
         Err(error) if matches!(error.downcast_ref(), Some(Error::UnknownRepo(_))) => {
@@ -124,6 +130,7 @@ async fn serve(
 /// missing first.
 async fn respond(
     mirror: &Arc<Mirror>,
+    method: &Method,
     uri: &Uri,
     version: Version,
     headers: &HeaderMap,
@@ -146,19 +153,24 @@ async fn respond(
             let mut progress = repo.fetch(item);
             let progress = progress.wait_for(|progress| match progress {
                 Progress::Waiting => false,
-                // Such clients cannot tell an aborted response from a complete
-                // one without the header that `incoming` sends for known sizes.
+                // HEAD responses drop the body without polling it, so they must
+                // wait for verification (`Progress::Stored`) instead of
+                // returning an unverified 200 OK. HTTP/1.0 clients also cannot
+                // tell an aborted response from a complete one without a known
+                // nonzero size.
                 Progress::Receiving(attempt) => {
-                    attempt.size > Some(0) || version > Version::HTTP_10
+                    *method != Method::HEAD
+                        && (attempt.size > Some(0) || version > Version::HTTP_10)
                 }
                 _ => true,
             });
-            // Waiting only fails if the task has panicked.
+            // Waiting only fails if the server is stopping.
             let progress = progress.await.map(|progress| progress.clone());
             match progress.unwrap_or(Progress::Failed) {
                 Progress::Receiving(attempt) => return Ok(incoming(attempt)),
                 Progress::Stored => match look_up(true).await? {
                     Answer::Ready(response) => return Ok(response),
+                    Answer::NotFound => StatusCode::NOT_FOUND,
                     _ => StatusCode::SERVICE_UNAVAILABLE,
                 },
                 Progress::Refused => StatusCode::NOT_FOUND,
@@ -241,12 +253,13 @@ fn answer(
                 return without_catalog();
             }
         }
-        Endpoint::File(name) => {
-            let Some(file) = store.find_file(repo, name)? else {
+        Endpoint::File(name) => match store.lookup_file(repo, name)? {
+            FileLookup::Found(file) => (file, FILE),
+            FileLookup::Missing => {
                 return Ok(Answer::Fetch(live.clone(), Item::File(name.clone())));
-            };
-            (file, FILE)
-        }
+            }
+            FileLookup::Unknown => return Ok(Answer::NotFound),
+        },
         Endpoint::Search(path) => {
             let query = uri.query().map(|query| format!("?{query}"));
             let query = format!("{path}{}", query.unwrap_or_default());
@@ -285,13 +298,14 @@ async fn search(mirror: &Mirror, repo: &LiveRepo, query: String) -> Response {
     };
     match repo.search(query).await {
         Ok(results) => {
+            let headers = [(CACHE_CONTROL, HeaderValue::from_static(CACHING))];
             let content_type = results.content_type.map(|value| [(CONTENT_TYPE, value)]);
             // Unlike a body, which is dropped before its last piece was sent.
             let content = Bytes::from_owner(Results {
                 content: results.content,
                 _permit: permit,
             });
-            (results.status, content_type, content).into_response()
+            (results.status, headers, content_type, content).into_response()
         }
         // Clients distinguish these.
         Err(FetchError::Status { status, .. }) if status.is_client_error() => {
@@ -340,14 +354,32 @@ fn stored(
     request: &HeaderMap,
 ) -> io::Result<Response> {
     let metadata = file.metadata()?;
-    let modified = httpdate::fmt_http_date(metadata.modified()?);
-    // Not whether it is older, as an older catalog can replace a newer one.
-    let is_known = request
-        .get(IF_MODIFIED_SINCE)
-        .is_some_and(|known| known == modified.as_str());
+    let mtime = metadata.modified()?;
+    let modified = httpdate::fmt_http_date(mtime);
+    let mtime_nanos = mtime.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    // Stored files, catalogs, and manifests are replaced copy-on-write, so
+    // (inode, size, mtime) uniquely identifies a specific stored version even
+    // across same-second updates.
+    let etag = format!(
+        "\"{:x}-{:x}-{:x}\"",
+        metadata.ino(),
+        metadata.len(),
+        mtime_nanos
+    );
+    // Per RFC 9110 §13.1.3, If-None-Match takes precedence over If-Modified-Since.
+    let is_known = match request.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
+        Some(tags) => tags
+            .split(',')
+            .map(str::trim)
+            .any(|tag| tag == "*" || tag == etag || tag.strip_prefix("W/") == Some(etag.as_str())),
+        None => request
+            .get(IF_MODIFIED_SINCE)
+            .is_some_and(|known| known == modified.as_str()),
+    };
     let headers = [
         (CONTENT_TYPE, content_type.to_owned()),
         (CACHE_CONTROL, CACHING.to_owned()),
+        (ETAG, etag),
         (LAST_MODIFIED, modified),
         (CONTENT_LENGTH, metadata.len().to_string()),
     ];

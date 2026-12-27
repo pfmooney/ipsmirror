@@ -266,9 +266,12 @@ impl TestServer {
         panic!("no complete response");
     }
 
-    fn set_sources(&self, main: &str) {
+    async fn set_sources(&self, main: &str) {
         let repo = REPO.parse().unwrap();
-        self.mirror.set_sources(&repo, sources(main, &[])).unwrap();
+        self.mirror
+            .set_sources(&repo, sources(main, &[]))
+            .await
+            .unwrap();
     }
 
     fn has_file(&self, content: &[u8]) -> bool {
@@ -366,7 +369,7 @@ async fn everything_is_fetched_once_and_kept() {
     let down = Unreachable::new();
     for settings in ["", OFFLINE] {
         let server = TestServer::start(state.path(), settings).await;
-        server.set_sources(&down.url);
+        server.set_sources(&down.url).await;
         for (path, content) in &expected {
             let reply = promptly(server.get(path)).await;
             assert_eq!(reply.body, *content, "{path}");
@@ -732,7 +735,9 @@ async fn one_publisher_per_repo() {
 
     let path = manifest_path("a");
     for (publisher, other) in [("one", "two"), ("two", "one")] {
-        server.set_sources(&format!("{}/{publisher}", main.url));
+        server
+            .set_sources(&format!("{}/{publisher}", main.url))
+            .await;
         // The first request waits for the new catalog.
         let expected = Outcome::complete(&attrs(&base(&[publisher])));
         let prefixed = format!("{publisher}/{ATTRS}");
@@ -749,7 +754,7 @@ async fn one_publisher_per_repo() {
         assert_eq!(server.try_get(&versions).await.status, 200);
     }
     // The catalog of another repository is kept if this one becomes ambiguous.
-    server.set_sources(&main.url);
+    server.set_sources(&main.url).await;
     let expected = Outcome::complete(&attrs(&base(&["two"])));
     assert_eq!(server.try_get(ATTRS).await, expected);
 }
@@ -924,7 +929,7 @@ async fn forced_refresh() {
 
     until(|| server.missing_manifests().is_empty()).await;
     let down = Unreachable::new();
-    server.set_sources(&down.url);
+    server.set_sources(&down.url).await;
     let error = refresh().await.unwrap().unwrap_err().to_string();
     assert!(
         error.contains("127.0.0.1") && error.contains("refused"),
@@ -1178,7 +1183,7 @@ async fn queued_downloads_do_not_open_files() {
 #[tokio::test]
 async fn sources_change_while_fetching_manifests() {
     let (_state, server, main, _) = start_fetching_manifests().await;
-    server.set_sources(&Unreachable::new().url);
+    server.set_sources(&Unreachable::new().url).await;
     main.reply(100);
     settle().await;
     assert!(requests(&main).len() < 10);
@@ -1255,7 +1260,7 @@ async fn sources_change_during_a_refresh() {
     let (_state, server) = start("", None, &old_main.url, &[]).await;
     let client = server.spawn_get(ATTRS).await;
     until(|| requests(&old_main).len() == 1).await;
-    server.set_sources(&new_main.url);
+    server.set_sources(&new_main.url).await;
     let expected = Outcome::complete(&attrs(&new.base()));
     // This does not have to wait for the old check.
     assert_eq!(server.try_get(ATTRS).await, expected);
@@ -1276,12 +1281,12 @@ async fn repo_removed_during_a_refresh() {
     let client = server.spawn_get(ATTRS).await;
     until(|| requests(&main).len() == 1).await;
     let repo: RepoName = REPO.parse().unwrap();
-    server.mirror.remove_repo(&repo).unwrap();
+    server.mirror.remove_repo(&repo).await.unwrap();
     assert_eq!(server.try_get(ATTRS).await.status, 404);
     // Another one of the same name.
     let down = Unreachable::new();
     let sources = sources(&down.url, &[]);
-    server.mirror.add_repo(&repo, sources).unwrap();
+    server.mirror.add_repo(&repo, sources).await.unwrap();
 
     main.reply(100);
     assert_eq!(client.await.unwrap().status, 503);
@@ -1305,10 +1310,14 @@ async fn repo_changes_during_a_download() {
         client.read_exact(&mut start).await.unwrap();
 
         let expected = if remove {
-            server.mirror.remove_repo(&REPO.parse().unwrap()).unwrap();
+            server
+                .mirror
+                .remove_repo(&REPO.parse().unwrap())
+                .await
+                .unwrap();
             404
         } else {
-            server.set_sources(&new_main.url);
+            server.set_sources(&new_main.url).await;
             200
         };
         assert_eq!(server.try_get(&path).await.status, expected);
@@ -1332,7 +1341,7 @@ async fn shutdown_during_a_download() {
     server.shutdown.send(()).unwrap();
     settle().await;
     skip(SHUTDOWN_TIMEOUT.as_secs()).await;
-    promptly(server.task).await.unwrap();
+    promptly(server.task).await.unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -1356,6 +1365,7 @@ async fn searches() {
         reply.header("content-type"),
         Some("text/plain; charset=utf-8")
     );
+    assert_eq!(reply.header("cache-control"), Some(CACHE_CONTROL));
 
     let empty = Some(Vec::new());
     for (query, status, body) in [
@@ -1387,7 +1397,7 @@ async fn too_many_searches() {
     let (_state, server) = start("max_searches = 1", None, &main.url, &[]).await;
     let other = "other".parse().unwrap();
     let sources = sources(&main.url, &[]);
-    server.mirror.add_repo(&other, sources).unwrap();
+    server.mirror.add_repo(&other, sources).await.unwrap();
 
     let mut slow = server.open("search/1/x").await;
     slow.read_u8().await.unwrap();
@@ -1427,4 +1437,92 @@ async fn unusable_sources_in_the_database() {
     let error = server.mirror.refresh(&REPO.parse().unwrap()).await;
     let error = format!("{:#}", error.unwrap_err());
     assert!(error.contains("invalid source URL \"nonsense\""), "{error}");
+}
+
+/// HEAD on an unstored file must wait for verification rather than returning
+/// an unverified 200 OK while streaming.
+#[tokio::test]
+async fn head_on_unstored_file_verifies_content() {
+    let site = Site::new(&["a"], &[SMALL]);
+    let corrupt = FakeServer::start(|_| Reply::ok(vec![b'!'; SMALL.len()])).await;
+    let (_state, server) = start("", Some(&site), &corrupt.url, &[]).await;
+    let path = format!("/repo/{REPO}/{}", file_path(SMALL));
+    let head = server.request("HEAD", &path, "").await;
+    assert_eq!(head.status, 503);
+
+    let good = site.start().await;
+    let (_state, server) = start("", Some(&site), &good.url, &[]).await;
+    let head = server.request("HEAD", &path, "").await;
+    assert_eq!(head.status, 200);
+    assert_eq!(
+        head.header("content-length"),
+        Some(SMALL.len().to_string().as_str())
+    );
+}
+
+/// A catalog damaged after a failed refresh must still be repaired immediately
+/// in spite of the cooldown.
+#[tokio::test]
+async fn damaged_catalog_repaired_after_failed_refresh() {
+    let site = Site::new(&["a"], &[]);
+    let fail = Arc::new(AtomicBool::new(true));
+    let main = FakeServer::start({
+        let (site, fail) = (site.clone(), fail.clone());
+        move |path| {
+            if fail.load(Ordering::Relaxed) {
+                Reply::status(500)
+            } else {
+                site.reply(path)
+            }
+        }
+    })
+    .await;
+    let (state, server) = start("refresh_cooldown = 300", Some(&site), &main.url, &[]).await;
+    // Triggers a check that fails transiently while the stored catalog is good,
+    // starting the 300s cooldown with a cached failure.
+    assert_eq!(server.try_get(ATTRS).await.status, 200);
+    assert!(server.last_error().is_some());
+
+    // Now the upstream recovers, and the local catalog becomes damaged.
+    fail.store(false, Ordering::Relaxed);
+    let base_path = state
+        .path()
+        .join("repos/omnios%2F151060%2Fcore/catalog/1/catalog.base.C");
+    fs::write(&base_path, b"corrupt").unwrap();
+    // Requesting the catalog must repair it immediately instead of returning 503
+    // for the rest of the 300s cooldown.
+    let expected = Outcome::complete(&site.base());
+    assert_eq!(server.try_get("catalog/1/catalog.base.C").await, expected);
+}
+
+#[tokio::test]
+async fn failed_first_check_is_shared() {
+    let main = FakeServer::start_paused(|_| Reply::status(500)).await;
+    let (_state, server) = start("", None, &main.url, &[]).await;
+    let mut clients = Vec::new();
+    for _ in 0..5 {
+        clients.push(server.spawn_get(ATTRS).await);
+    }
+    settle().await;
+    main.reply(100);
+    for client in clients {
+        assert_eq!(client.await.unwrap().status, 503);
+    }
+    // Each request is tried twice at the main source.
+    assert_eq!(requests(&main).len(), 2);
+}
+
+#[tokio::test]
+async fn new_sources_end_failing_background_requests() {
+    let names: Vec<_> = (0..20).map(|i| format!("p{i}")).collect();
+    let names: Vec<_> = names.iter().map(String::as_str).collect();
+    let site = Site::new(&names, &[]);
+    let main = FakeServer::start_paused(|_| Reply::status(404)).await;
+    let settings = "max_requests_per_source = 2";
+    let (_state, server) = start_with_catalog(settings, &site, &main).await;
+    until(|| !requests(&main).is_empty()).await;
+    server.set_sources(&Unreachable::new().url).await;
+    main.reply(100);
+    settle().await;
+    assert!(requests(&main).len() <= 2);
 }

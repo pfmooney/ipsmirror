@@ -9,11 +9,14 @@
 //! which refuses it if the repository was removed or changed meanwhile.
 
 use std::collections::{BTreeMap, HashMap};
+use std::future::pending;
+use std::mem::take;
+use std::panic::resume_unwind;
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, SystemTime};
 
-use anyhow::{Context, ensure};
+use anyhow::{Context, bail, ensure};
 use axum::http::{HeaderValue, StatusCode};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use ips_catalog::Package;
@@ -26,8 +29,9 @@ use ipsmirror_store::{
     Budget, Error as StoreError, FileWriter, Rejection, Repo, RepoName, Repos, Sources, Store,
 };
 use tokio::sync::{Semaphore, watch};
-use tokio::task::spawn_blocking;
+use tokio::task::{JoinHandle, spawn_blocking};
 use tokio::time::{Instant, timeout_at};
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::config::Config;
 use crate::download::{Attempt, judge, receive};
@@ -60,22 +64,26 @@ pub type LiveRepos = BTreeMap<RepoName, Arc<LiveRepo>>;
 #[derive(Default)]
 struct Table {
     repos: Arc<LiveRepos>,
+    /// A task of each repository that fetches missing manifests. It ends when
+    /// the repository is removed or gets other sources.
+    fetchers: HashMap<RepoName, AbortOnDropHandle<()>>,
     /// See [`Repos::number`].
     number: u64,
 }
 
 impl Mirror {
     /// Also starts fetching missing manifests.
-    pub fn new(store: Arc<Store>, config: Config) -> anyhow::Result<Self> {
+    pub async fn new(store: Arc<Store>, config: Config) -> anyhow::Result<Self> {
         let client = (!config.offline).then(|| Client::new(config.max_requests));
         let mirror = Self {
-            store,
+            store: store.clone(),
             client: client.transpose()?,
             searches: Arc::new(Semaphore::new(config.max_searches.get().into())),
             config: Arc::new(config),
             table: Mutex::default(),
         };
-        mirror.publish(mirror.store.db().repos()?);
+        let repos = blocking(move || store.db().repos()).await?;
+        mirror.publish(repos);
         Ok(mirror)
     }
 
@@ -88,29 +96,56 @@ impl Mirror {
         lock(&self.table).repos.clone()
     }
 
-    /// Adds a repository, and starts fetching its catalog. This blocks, like the
-    /// other changes below.
-    pub fn add_repo(&self, name: &RepoName, sources: Sources) -> anyhow::Result<()> {
+    /// Adds a repository, and starts fetching its catalog.
+    pub async fn add_repo(
+        self: &Arc<Self>,
+        name: &RepoName,
+        sources: Sources,
+    ) -> anyhow::Result<()> {
         let sources = valid(sources)?;
-        self.publish(self.store.add_repo(name, &sources)?);
-        tracing::info!(%name, ?sources, "repository added");
-        self.start_refresh(name);
-        Ok(())
+        tracing::info!(%name, ?sources, "adding repository");
+        self.change(name, move |store, name| store.add_repo(name, &sources))
+            .await
     }
 
     /// Replaces the sources of a repository, and checks for a new catalog.
-    pub fn set_sources(&self, name: &RepoName, sources: Sources) -> anyhow::Result<()> {
+    pub async fn set_sources(
+        self: &Arc<Self>,
+        name: &RepoName,
+        sources: Sources,
+    ) -> anyhow::Result<()> {
         let sources = valid(sources)?;
-        self.publish(self.store.set_sources(name, &sources)?);
-        tracing::info!(%name, ?sources, "repository changed");
-        self.start_refresh(name);
-        Ok(())
+        tracing::info!(%name, ?sources, "changing repository");
+        self.change(name, move |store, name| store.set_sources(name, &sources))
+            .await
     }
 
-    pub fn remove_repo(&self, name: &RepoName) -> anyhow::Result<()> {
-        self.publish(self.store.remove_repo(name)?);
-        tracing::info!(%name, "repository removed");
-        Ok(())
+    pub async fn remove_repo(self: &Arc<Self>, name: &RepoName) -> anyhow::Result<()> {
+        tracing::info!(%name, "removing repository");
+        self.change(name, |store, name| store.remove_repo(name))
+            .await
+    }
+
+    /// Changes a repository in the store, and then here. This is completed even
+    /// if the caller is cancelled, as the two would differ otherwise.
+    async fn change(
+        self: &Arc<Self>,
+        name: &RepoName,
+        change: impl FnOnce(&Store, &RepoName) -> Result<Repos, StoreError> + Send + 'static,
+    ) -> anyhow::Result<()> {
+        let (mirror, name) = (self.clone(), name.clone());
+        let task = tokio::spawn(async move {
+            let (store, changed) = (mirror.store.clone(), name.clone());
+            mirror.publish(blocking(move || change(&store, &changed)).await?);
+            // In the background, as the source may not be reachable.
+            if let Some(live) = mirror.repos().get(&name)
+                && !live.is_main_down()
+            {
+                live.check_catalog(true);
+            }
+            Ok(())
+        });
+        join(task).await
     }
 
     /// Brings the table in line with the database, unless a later change already
@@ -120,29 +155,27 @@ impl Mirror {
         if table.number > repos.number {
             return;
         }
-        let live = repos.by_name.into_iter().map(|(name, repo)| {
-            let live = match table.repos.get(&name) {
-                Some(live) if live.repo == repo => live.clone(),
-                _ => self.new_live(repo),
+        let mut old = take(&mut *table);
+        let mut live_repos = LiveRepos::new();
+        for (name, repo) in repos.by_name {
+            let kept = old.repos.get(&name).filter(|live| live.repo == repo);
+            let (live, fetcher) = match kept.cloned().zip(old.fetchers.remove(&name)) {
+                Some(kept) => kept,
+                None => {
+                    let live = Arc::new(self.new_live(repo));
+                    let checks = live.catalog_checked.subscribe();
+                    let fetcher = tokio::spawn(fetch_manifests(Arc::downgrade(&live), checks));
+                    (live, AbortOnDropHandle::new(fetcher))
+                }
             };
-            (name, live)
-        });
-        *table = Table {
-            repos: Arc::new(live.collect()),
-            number: repos.number,
-        };
-    }
-
-    /// In the background, as the source may not be reachable.
-    fn start_refresh(&self, name: &RepoName) {
-        if let Some(live) = self.repos().get(name)
-            && !live.is_main_down()
-        {
-            live.check_catalog(true);
+            table.fetchers.insert(name.clone(), fetcher);
+            live_repos.insert(name, live);
         }
+        table.repos = Arc::new(live_repos);
+        table.number = repos.number;
     }
 
-    fn new_live(&self, repo: Repo) -> Arc<LiveRepo> {
+    fn new_live(&self, repo: Repo) -> LiveRepo {
         let config = |url: &String| SourceConfig {
             url: url.clone(),
             max_requests: self.config.max_requests_per_source,
@@ -159,18 +192,15 @@ impl Mirror {
                 .inspect_err(report)
                 .ok()
         });
-        let (catalog_checked, checks) = watch::channel(());
-        let live = Arc::new(LiveRepo {
+        LiveRepo {
             store: self.store.clone(),
             config: self.config.clone(),
             repo,
             upstream,
             tasks: Mutex::default(),
             last_check: Mutex::default(),
-            catalog_checked,
-        });
-        tokio::spawn(fetch_manifests(Arc::downgrade(&live), checks));
-        live
+            catalog_checked: watch::Sender::new(()),
+        }
     }
 
     /// Checks for a new catalog regardless of the cooldown, and waits for the
@@ -186,10 +216,12 @@ impl Mirror {
             live.repo.sources().main
         );
         let mut check = live.check_catalog(true);
-        // Waiting only fails if the task has panicked.
+        // Only fails if the server is stopping.
         let outcome = check.outcome.wait_for(Option::is_some).await?.clone();
-        outcome.transpose().map_err(anyhow::Error::msg)?;
-        Ok(())
+        match outcome {
+            Some(Outcome::Failed(error) | Outcome::NeedsAdmin(error)) => bail!(error),
+            Some(Outcome::Ok(_)) | None => Ok(()),
+        }
     }
 }
 
@@ -208,19 +240,12 @@ fn valid(sources: Sources) -> anyhow::Result<Sources> {
     Ok(sources)
 }
 
-/// Fetches missing manifests now and after each successful check of the
-/// catalog, until the repository is dropped.
+/// Fetches missing manifests now and after each successful check of the catalog.
+/// Does not keep the repository, and thus the store, while waiting for one.
 async fn fetch_manifests(repo: Weak<LiveRepo>, mut checks: watch::Receiver<()>) {
-    loop {
-        let Some(repo) = repo.upgrade() else {
-            return;
-        };
-        // In its own task, so that a panic does not end this one.
-        let name = repo.repo.name().clone();
-        let fetch = tokio::spawn(async move { repo.fetch_missing_manifests().await });
-        if let Err(error) = fetch.await {
-            tracing::error!(repo = %name, %error, "bug while fetching manifests");
-        }
+    while let Some(repo) = repo.upgrade() {
+        repo.fetch_missing_manifests().await;
+        drop(repo);
         if checks.changed().await.is_err() {
             return;
         }
@@ -268,9 +293,16 @@ struct Check {
     outcome: watch::Receiver<Option<Outcome>>,
 }
 
-/// The `Last-Modified` time of the catalog that is now stored, to ask for later
-/// changes, or the text of an error with its causes.
-type Outcome = Result<Option<SystemTime>, String>;
+/// The outcome of a check. Errors are the text of one with its causes.
+#[derive(Clone)]
+enum Outcome {
+    /// The `Last-Modified` time of the catalog that is now stored, to ask for
+    /// later changes.
+    Ok(Option<SystemTime>),
+    Failed(String),
+    /// Trying again is of no use before an admin has changed the sources.
+    NeedsAdmin(String),
+}
 
 /// A response that is not stored.
 pub struct Fetched {
@@ -291,12 +323,12 @@ impl LiveRepo {
         let (sender, receiver) = watch::channel(Progress::Waiting);
         tasks.insert(item.clone(), receiver.clone());
         drop(tasks);
-        let entry = TaskEntry {
-            repo: self.clone(),
-            item,
-        };
+        let repo = self.clone();
         tokio::spawn(async move {
-            let outcome = entry.repo.fetch_item(&entry.item, &sender).await;
+            let outcome = repo.fetch_item(&item, &sender).await;
+            // First, so that a client that tries again at once does not get the
+            // same outcome.
+            lock(&repo.tasks).remove(&item);
             sender.send_replace(outcome);
         });
         receiver
@@ -370,18 +402,6 @@ impl LiveRepo {
     }
 }
 
-/// Removes an item from `tasks` on drop, thus also after a panic.
-struct TaskEntry {
-    repo: Arc<LiveRepo>,
-    item: Item,
-}
-
-impl Drop for TaskEntry {
-    fn drop(&mut self) {
-        lock(&self.repo.tasks).remove(&self.item);
-    }
-}
-
 fn is_refusal(error: &anyhow::Error) -> bool {
     error
         .downcast_ref()
@@ -404,7 +424,15 @@ impl LiveRepo {
             return Ok(());
         }
         let check = self.check_catalog(false);
-        if self.wait_for(check.clone()).await && !self.blocking(Self::has_catalog).await? {
+        let is_old = check.outcome.borrow().is_some();
+        let may_repair = match self.wait_for(check.clone()).await {
+            Some(Outcome::Ok(_)) => true,
+            // There was a catalog when it failed, as the check would not have
+            // been kept otherwise.
+            Some(Outcome::Failed(_)) => is_old,
+            Some(Outcome::NeedsAdmin(_)) | None => false,
+        };
+        if may_repair && !self.blocking(Self::has_catalog).await? {
             // It was damaged since, and only another check can replace it.
             let is_same = |last: &mut Check| last.outcome.same_channel(&check.outcome);
             lock(&self.last_check).take_if(is_same);
@@ -413,11 +441,11 @@ impl LiveRepo {
         Ok(())
     }
 
-    /// Returns whether the check was successful, as far as that is known in time.
-    async fn wait_for(&self, mut check: Check) -> bool {
+    /// Returns the outcome if it is known in time.
+    async fn wait_for(&self, mut check: Check) -> Option<Outcome> {
         let deadline = check.started + Duration::from_secs(self.config.refresh_timeout.into());
         let outcome = timeout_at(deadline, check.outcome.wait_for(Option::is_some)).await;
-        matches!(outcome, Ok(Ok(outcome)) if matches!(*outcome, Some(Ok(_))))
+        outcome.ok()?.ok()?.clone()
     }
 
     fn is_main_down(&self) -> bool {
@@ -439,7 +467,7 @@ impl LiveRepo {
             }
             // Without a former success, these sources may never have had the
             // stored catalog. The time would then mean nothing to them.
-            if !force && let Some(Ok(last_modified)) = &*last.outcome.borrow() {
+            if !force && let Some(Outcome::Ok(last_modified)) = &*last.outcome.borrow() {
                 since = *last_modified;
             }
         }
@@ -453,32 +481,49 @@ impl LiveRepo {
 
         let repo = self.clone();
         tokio::spawn(async move {
-            let outcome = repo.update_catalog(since).await;
-            let needs_admin = outcome.as_ref().is_err_and(|error| {
-                matches!(
-                    error.downcast_ref(),
-                    Some(StoreError::Rejected(Rejection::SeveralPublishers(..)))
-                )
-            });
-            let outcome = outcome.map_err(|error| format!("{error:#}"));
-            repo.record_check(outcome.clone()).await;
-            if outcome.is_ok() {
-                repo.catalog_checked.send_replace(());
-            } else if !needs_admin && let Ok(false) = repo.blocking(Self::has_catalog).await {
-                // There is nothing to serve during a cooldown.
-                *lock(&repo.last_check) = None;
+            let outcome = match repo.update_catalog(since).await {
+                Ok(last_modified) => Outcome::Ok(last_modified),
+                Err(error)
+                    if matches!(
+                        error.downcast_ref(),
+                        Some(StoreError::Rejected(Rejection::SeveralPublishers(..)))
+                    ) =>
+                {
+                    Outcome::NeedsAdmin(format!("{error:#}"))
+                }
+                Err(error) => Outcome::Failed(format!("{error:#}")),
+            };
+            repo.record_check(&outcome).await;
+            match &outcome {
+                Outcome::Ok(_) => {
+                    repo.catalog_checked.send_replace(());
+                }
+                Outcome::Failed(_) => {
+                    if let Ok(false) = repo.blocking(Self::has_catalog).await {
+                        // There is nothing to serve during a cooldown.
+                        *lock(&repo.last_check) = None;
+                    }
+                }
+                Outcome::NeedsAdmin(_) => {}
             }
             sender.send_replace(Some(outcome));
         });
         check
     }
 
-    async fn record_check(self: &Arc<Self>, outcome: Outcome) {
-        if let Err(error) = &outcome {
-            tracing::warn!(repo = %self.repo.name(), error, "cannot refresh catalog");
-        }
+    async fn record_check(self: &Arc<Self>, outcome: &Outcome) {
+        let error = match outcome {
+            Outcome::Ok(_) => None,
+            Outcome::Failed(error) | Outcome::NeedsAdmin(error) => {
+                tracing::warn!(repo = %self.repo.name(), error, "cannot refresh catalog");
+                Some(error.clone())
+            }
+        };
         let recorded = self.blocking(move |live| {
-            let result = outcome.as_ref().map(|_| ()).map_err(String::as_str);
+            let result = match &error {
+                Some(error) => Err(error.as_str()),
+                None => Ok(()),
+            };
             live.store.db().record_refresh(&live.repo, result)
         });
         match recorded.await {
@@ -523,14 +568,16 @@ impl LiveRepo {
                 let mut fetch = self.request(request, Priority::Client, size)?;
                 let response = fetch.next_response().await?;
                 let (response, file) = self.save(&mut fetch, response, &budget).await?;
-                anyhow::Ok((name, response, file))
+                // There can be hundreds, too many to keep them all open.
+                let staged = self.blocking(move |_| file.stage()).await?;
+                anyhow::Ok((name, response, staged))
             })
             .buffer_unordered(self.parallel_requests());
         let files: Vec<_> = downloads.try_collect().await?;
         // Only now, as downloads would time out if not polled meanwhile.
         let stored = self.blocking(move |live| {
             for (name, response, file) in files {
-                judge(response, catalog.add(&name, file))?;
+                judge(response, catalog.add_staged(&name, file))?;
             }
             live.store.put_catalog(&live.repo, catalog)
         });
@@ -667,10 +714,21 @@ async fn read(response: &mut Response) -> Result<Vec<u8>, FetchError> {
     Ok(content)
 }
 
-/// Runs a function on a thread for blocking calls. It is not cancelled. If it
-/// panics, so does the caller, which ends one task or connection.
+/// Runs a function on a thread for blocking calls. It is not cancelled.
 pub async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-    spawn_blocking(f).await.expect("blocking call panicked")
+    join(spawn_blocking(f)).await
+}
+
+async fn join<T>(task: JoinHandle<T>) -> T {
+    match task.await {
+        Ok(value) => value,
+        Err(error) => match error.try_into_panic() {
+            // Only in tests, as a panic otherwise ends the process.
+            Ok(panic) => resume_unwind(panic),
+            // The runtime is shutting down, and drops the caller next.
+            Err(_) => pending().await,
+        },
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -686,18 +744,22 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(state.path(), true).unwrap());
         let config = "listen = \"[::1]:0\"\nstate_dir = \"\"\noffline = true\n";
-        let mirror = Mirror::new(store.clone(), toml::from_str(config).unwrap()).unwrap();
+        let mirror = Arc::new(
+            Mirror::new(store.clone(), toml::from_str(config).unwrap())
+                .await
+                .unwrap(),
+        );
         let name = "a".parse().unwrap();
         let sources = Sources {
             main: "http://main".to_owned(),
             mirrors: Default::default(),
         };
         let before = store.db().repos().unwrap();
-        mirror.add_repo(&name, sources).unwrap();
+        mirror.add_repo(&name, sources).await.unwrap();
         let present = store.db().repos().unwrap();
         mirror.publish(before);
         assert!(mirror.repos().contains_key(&name));
-        mirror.remove_repo(&name).unwrap();
+        mirror.remove_repo(&name).await.unwrap();
         mirror.publish(present);
         assert!(mirror.repos().is_empty());
     }

@@ -49,9 +49,9 @@ pub fn bind(state_dir: &Path) -> anyhow::Result<UnixListener> {
 
 pub fn router(mirror: Arc<Mirror>) -> Router {
     Router::new()
-        .route("/repo/add", operation(add_repo))
-        .route("/repo/set", operation(set_repo))
-        .route("/repo/remove", operation(remove_repo))
+        .route("/repo/add", post(add_repo))
+        .route("/repo/set", post(set_repo))
+        .route("/repo/remove", post(remove_repo))
         .route("/repo/list", operation(list_repos))
         .route("/refresh", post(refresh))
         .route("/status", operation(status))
@@ -86,12 +86,20 @@ async fn refresh(
     respond(result.await)
 }
 
-fn add_repo(mirror: &Mirror, repo: Repo) -> anyhow::Result<()> {
-    mirror.add_repo(&repo.name.parse()?, sources(repo))
+async fn add_repo(
+    State(mirror): State<Arc<Mirror>>,
+    Json(repo): Json<Repo>,
+) -> Result<Json<()>, (StatusCode, String)> {
+    let result = async { mirror.add_repo(&repo.name.parse()?, sources(repo)).await };
+    respond(result.await)
 }
 
-fn set_repo(mirror: &Mirror, repo: Repo) -> anyhow::Result<()> {
-    mirror.set_sources(&repo.name.parse()?, sources(repo))
+async fn set_repo(
+    State(mirror): State<Arc<Mirror>>,
+    Json(repo): Json<Repo>,
+) -> Result<Json<()>, (StatusCode, String)> {
+    let result = async { mirror.set_sources(&repo.name.parse()?, sources(repo)).await };
+    respond(result.await)
 }
 
 fn sources(repo: Repo) -> Sources {
@@ -101,8 +109,12 @@ fn sources(repo: Repo) -> Sources {
     }
 }
 
-fn remove_repo(mirror: &Mirror, name: String) -> anyhow::Result<()> {
-    mirror.remove_repo(&name.parse()?)
+async fn remove_repo(
+    State(mirror): State<Arc<Mirror>>,
+    Json(name): Json<String>,
+) -> Result<Json<()>, (StatusCode, String)> {
+    let result = async { mirror.remove_repo(&name.parse()?).await };
+    respond(result.await)
 }
 
 fn list_repos(mirror: &Mirror, (): ()) -> anyhow::Result<Vec<Repo>> {

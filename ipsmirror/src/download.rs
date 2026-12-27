@@ -90,8 +90,15 @@ impl LiveRepo {
             Priority::Client,
             size.map_or(Size::AtMost(max_size), Size::Exactly),
         )?;
+        let mut last_error: Option<anyhow::Error> = None;
         loop {
-            let mut response = fetch.next_response().await?;
+            let mut response = match fetch.next_response().await {
+                Ok(response) => response,
+                Err(FetchError::NoSource(_)) if last_error.is_some() => {
+                    return Err(last_error.unwrap());
+                }
+                Err(error) => return Err(error.into()),
+            };
             let create = move |live: &Self| {
                 let writer = live.store.new_file(&Budget::new(max_size))?;
                 let file = writer.reader()?;
@@ -110,22 +117,26 @@ impl LiveRepo {
                     complete: false,
                 });
             };
-            if let Ok(writer) = receive(&mut response, writer, on_progress).await? {
-                let available = writer.written();
-                let wanted = wanted.clone();
-                let committed = self
-                    .blocking(move |live| judge(response, live.store.commit_file(&wanted, writer)));
-                match committed.await {
-                    Err(StoreError::Rejected(_)) => {}
-                    result => {
-                        result?;
-                        sender.send_replace(Received {
-                            available,
-                            complete: true,
-                        });
-                        return Ok(());
+            match receive(&mut response, writer, on_progress).await? {
+                Ok(writer) => {
+                    let available = writer.written();
+                    let wanted = wanted.clone();
+                    let committed = self.blocking(move |live| {
+                        judge(response, live.store.commit_file(&wanted, writer))
+                    });
+                    match committed.await {
+                        Err(error @ StoreError::Rejected(_)) => last_error = Some(error.into()),
+                        result => {
+                            result?;
+                            sender.send_replace(Received {
+                                available,
+                                complete: true,
+                            });
+                            return Ok(());
+                        }
                     }
                 }
+                Err(error) => last_error = Some(error.into()),
             }
             progress.send_replace(Progress::Waiting);
         }

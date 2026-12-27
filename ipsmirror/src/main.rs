@@ -79,9 +79,9 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         .with_context(|| format!("cannot listen on {}", config.listen))?;
     tracing::info!(address = %config.listen, "listening");
     let admin_listener = admin::bind(&config.state_dir)?;
-    let mirror = Arc::new(Mirror::new(Arc::new(store), config)?);
+    let mirror = Arc::new(Mirror::new(Arc::new(store), config).await?);
     tokio::select! {
-        () = server::run(mirror.clone(), listener, shutdown) => {}
+        result = server::run(mirror.clone(), listener, shutdown) => result?,
         _ = axum::serve(admin_listener, admin::router(mirror)) => {}
     }
     Ok(())

@@ -123,7 +123,7 @@ struct TestServer {
     mirror: Arc<Mirror>,
     address: SocketAddr,
     shutdown: oneshot::Sender<()>,
-    task: JoinHandle<()>,
+    task: JoinHandle<std::io::Result<()>>,
 }
 
 impl TestServer {
@@ -132,7 +132,7 @@ impl TestServer {
         let required = "listen = \"[::1]:0\"\nstate_dir = \"\"\n";
         let config: Config = toml::from_str(&format!("{required}{settings}")).unwrap();
         let store = Arc::new(Store::open(state, true).unwrap());
-        let mirror = Arc::new(Mirror::new(store, config).unwrap());
+        let mirror = Arc::new(Mirror::new(store, config).await.unwrap());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (shutdown, stopped) = oneshot::channel();
@@ -164,7 +164,7 @@ impl TestServer {
 
     async fn stop(self) {
         self.shutdown.send(()).unwrap();
-        self.task.await.unwrap();
+        self.task.await.unwrap().unwrap();
     }
 
     async fn connect(&self) -> TcpStream {
@@ -278,10 +278,21 @@ async fn conditional_requests() {
         }
     }
 
-    // The source went back to an older catalog.
+    // Same-second update gets a different ETag and does not falsely return 304.
+    let etag_before = server
+        .request("GET", &path, "")
+        .await
+        .header("etag")
+        .unwrap()
+        .to_owned();
+    let inm = format!("If-None-Match: {etag_before}\r\n");
+    assert_eq!(server.request("GET", &path, &inm).await.status, 304);
+
+    // The source went back to an older catalog (or same-second replacement).
     let repo = REPO.parse().unwrap();
     let base = sign(json!({"omnios": {"x": [{"version": "1,5.11"}]}}));
     put_catalog(server.store(), &repo, &base, MODIFIED_SECONDS - 1);
+    assert_eq!(server.request("GET", &path, &inm).await.status, 200);
     let header = format!("If-Modified-Since: {MODIFIED}\r\n");
     let reply = server.request("GET", &path, &header).await;
     assert_eq!(reply.status, 200);
@@ -348,7 +359,11 @@ async fn repos_change_while_serving() {
         main: "http://main.example".to_owned(),
         mirrors: BTreeSet::new(),
     };
-    server.mirror.add_repo(&repo, sources.clone()).unwrap();
+    server
+        .mirror
+        .add_repo(&repo, sources.clone())
+        .await
+        .unwrap();
     assert_eq!(server.get("versions/0/").await.status, 200);
     fill(server.store(), &repo);
     assert_eq!(server.get(FILE_PATH).await.status, 200);
@@ -358,13 +373,13 @@ async fn repos_change_while_serving() {
     let path = format!("omnios/{FILE_PATH}");
     assert_eq!(server.get(&path).await.status, 200);
     let nested = format!("{REPO}/omnios").parse().unwrap();
-    server.mirror.add_repo(&nested, sources).unwrap();
+    server.mirror.add_repo(&nested, sources).await.unwrap();
     assert_eq!(server.get(&path).await.status, 404);
-    server.mirror.remove_repo(&nested).unwrap();
+    server.mirror.remove_repo(&nested).await.unwrap();
     assert_eq!(server.get(&path).await.status, 200);
     assert!(Arc::ptr_eq(&server.mirror.repos()[&repo], &live));
 
-    server.mirror.remove_repo(&repo).unwrap();
+    server.mirror.remove_repo(&repo).await.unwrap();
     for path in ["versions/0/", "catalog/1/catalog.attrs", FILE_PATH] {
         assert_eq!(server.get(path).await.status, 404);
     }
@@ -378,21 +393,21 @@ async fn concurrent_changes_of_repos() {
     let mut changes = JoinSet::new();
     for task in 0..8 {
         let mirror = server.mirror.clone();
-        changes.spawn_blocking(move || {
+        changes.spawn(async move {
             let sources = |main: &str| Sources {
                 main: main.to_owned(),
                 mirrors: BTreeSet::new(),
             };
             let own = format!("own{task}").parse().unwrap();
             let shared = "shared".parse().unwrap();
-            mirror.add_repo(&own, sources("http://new")).unwrap();
+            mirror.add_repo(&own, sources("http://new")).await.unwrap();
             for index in 0..50 {
                 let main = format!("http://host/{index}");
-                mirror.set_sources(&own, sources(&main)).unwrap();
+                mirror.set_sources(&own, sources(&main)).await.unwrap();
                 // The other tasks may be faster.
-                let _ = mirror.add_repo(&shared, sources("http://old"));
-                let _ = mirror.set_sources(&shared, sources("http://new"));
-                let _ = mirror.remove_repo(&shared);
+                let _ = mirror.add_repo(&shared, sources("http://old")).await;
+                let _ = mirror.set_sources(&shared, sources("http://new")).await;
+                let _ = mirror.remove_repo(&shared).await;
                 assert_eq!(mirror.repos()[&own].repo.sources().main, main);
             }
         });
@@ -421,6 +436,11 @@ async fn not_available() {
         "other/status/0",
         &format!("other/{MANIFEST_PATH}"),
         &format!("other/{FILE_PATH}"),
+        // Embedded wrong publisher in FMRI
+        "manifest/0/pkg%3A%2F%2Fother%2Frelease%2Fname@0.5.11%2C5.11-151060.8%3A20261218T185023Z",
+        // Empty/invalid publisher segments
+        "/versions/0",
+        "bad!pub/versions/0",
         // Hostile
         "catalog/1/../catalog.attrs",
         "catalog/1/..%2F..%2F..%2Fstate.db",
@@ -517,7 +537,7 @@ async fn shutdown_lets_requests_finish() {
     let mut reply = vec![first];
     connection.read_to_end(&mut reply).await.unwrap();
     assert!(reply.ends_with(BASE));
-    server.task.await.unwrap();
+    server.task.await.unwrap().unwrap();
     assert!(TcpStream::connect(address).await.is_err());
 }
 
