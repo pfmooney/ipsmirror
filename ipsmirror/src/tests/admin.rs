@@ -190,12 +190,13 @@ fn add_package(store: &Store, repo: &RepoName, fmri: &str, size: usize) {
         .put_manifest(
             &store.db().repo(repo).unwrap(),
             &package,
-            document(manifest.as_bytes(), 0),
+            written(store, manifest.as_bytes(), 0),
         )
         .unwrap();
-    let mut writer = store.new_file(repo, &hash).unwrap();
-    writer.write_all(&content).unwrap();
-    store.commit_file(writer).unwrap();
+    let wanted = store.wanted_file(repo, &hash).unwrap();
+    store
+        .commit_file(&wanted, written(store, &content, 0))
+        .unwrap();
 }
 
 /// The sizes tell which file is which:

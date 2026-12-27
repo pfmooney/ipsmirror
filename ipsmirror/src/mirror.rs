@@ -16,27 +16,28 @@ use std::time::{Duration, SystemTime};
 use anyhow::ensure;
 use axum::http::{HeaderValue, StatusCode};
 use futures_util::{StreamExt, TryStreamExt, stream};
-use ips_catalog::{CatalogAttrs, Package};
+use ips_catalog::Package;
 use ips_types::ContentHash;
 use ipsmirror_fetch::{
     Client, Error as FetchError, Fetch, Priority, Request, Response, Size, SourceConfig, Upstream,
 };
-use ipsmirror_store::{Document, Error as StoreError, Repo, RepoName, Store};
+use ipsmirror_store::{Budget, Error as StoreError, FileWriter, Repo, RepoName, Store};
 use tokio::sync::watch;
 use tokio::task::spawn_blocking;
 use tokio::time::{Instant, timeout_at};
 
 use crate::config::Config;
-use crate::download::Attempt;
+use crate::download::{Attempt, judge, receive};
 
 pub const ATTRS: &str = "catalog.attrs";
 
-/// Limits for single responses that are kept in memory. The files of a catalog
-/// must not exceed theirs together either, but this is only noticed as they are
-/// completed, so those received in parallel can take more memory.
-const MAX_CATALOG: u64 = 128 * 1024 * 1024;
-const MAX_MANIFEST: u64 = 64 * 1024 * 1024;
-const MAX_SEARCH: u64 = 16 * 1024 * 1024;
+/// Limits what is received for a catalog with all its files. The files of a repo
+/// with 837 package versions add up to 0.95 MB, so this is for almost a million.
+const MAX_CATALOG: u64 = if cfg!(test) { MIB } else { 1024 * MIB };
+const MAX_MANIFEST: u64 = 64 * MIB;
+/// Search results are kept in memory.
+const MAX_SEARCH: u64 = 16 * MIB;
+const MIB: u64 = 1024 * 1024;
 
 /// All repositories with their sources.
 pub struct Mirror {
@@ -217,21 +218,11 @@ struct Check {
 /// changes, or the text of an error with its causes.
 type Outcome = Result<Option<SystemTime>, String>;
 
-/// A completely received response.
+/// A response that is not stored.
 pub struct Fetched {
     pub status: StatusCode,
     pub content_type: Option<HeaderValue>,
     pub content: Vec<u8>,
-    last_modified: Option<SystemTime>,
-}
-
-impl Fetched {
-    fn document(&self) -> Document<'_> {
-        Document {
-            content: &self.content,
-            last_modified: self.last_modified,
-        }
-    }
 }
 
 /// Fetching items for clients
@@ -282,8 +273,25 @@ impl LiveRepo {
 
     /// Runs a query at the main source.
     pub async fn search(&self, query: String) -> Result<Fetched, FetchError> {
-        self.get(Request::Search(query), Priority::Client, MAX_SEARCH)
-            .await
+        let size = Size::AtMost(MAX_SEARCH);
+        let mut fetch = self.request(Request::Search(query), Priority::Client, size)?;
+        let mut response = fetch.next_response().await?;
+        loop {
+            let error = match read(&mut response).await {
+                Ok(content) => {
+                    return Ok(Fetched {
+                        status: response.status(),
+                        content_type: response.content_type().cloned(),
+                        content,
+                    });
+                }
+                Err(error) => error,
+            };
+            response = match fetch.next_response().await {
+                Err(FetchError::NoSource(_)) => return Err(error),
+                result => result?,
+            };
+        }
     }
 
     pub(crate) fn request(
@@ -383,7 +391,7 @@ impl LiveRepo {
             repo.record_check(outcome.clone()).await;
             if outcome.is_ok() {
                 repo.catalog_checked.send_replace(());
-            } else if let Ok(None) = repo.blocking(Self::stored_attrs).await {
+            } else if let Ok(false) = repo.blocking(Self::has_catalog).await {
                 // There is nothing to serve during a cooldown.
                 *lock(&repo.last_check) = None;
             }
@@ -414,52 +422,53 @@ impl LiveRepo {
         self: &Arc<Self>,
         since: Option<SystemTime>,
     ) -> anyhow::Result<Option<SystemTime>> {
-        let stored = self.blocking(Self::stored_attrs).await?;
+        let has_catalog = self.blocking(Self::has_catalog).await?;
         let size = Size::AtMost(MAX_CATALOG);
+        let budget = Budget::new(MAX_CATALOG);
         let mut fetch = self.request(Request::CatalogAttrs, Priority::Client, size)?;
-        let response = match since.filter(|_| stored.is_some()) {
+        let response = match since.filter(|_| has_catalog) {
             Some(since) => match fetch.next_if_modified(since).await? {
                 Some(response) => response,
                 None => return Ok(Some(since)),
             },
             None => fetch.next_response().await?,
         };
-        let attrs = read(&mut fetch, response).await?;
-        let last_modified = attrs.last_modified;
-        if stored.as_ref() == Some(&attrs.content) {
+        let (response, attrs) = self.save(&mut fetch, response, &budget).await?;
+        let last_modified = response.last_modified();
+        let new = self.blocking(move |live| {
+            let new = live.store.new_catalog(&live.repo.name, attrs);
+            judge(response, new)
+        });
+        let Some(mut catalog) = new.await? else {
             return Ok(last_modified);
-        }
+        };
 
-        let listed = CatalogAttrs::parse(&attrs.content)?.files;
-        let downloads = stream::iter(listed.into_keys())
+        let names: Vec<_> = catalog.missing().cloned().collect();
+        let downloads = stream::iter(names)
             .map(|name| async {
                 let request = Request::Catalog(name.clone());
-                let file = self.get(request, Priority::Client, MAX_CATALOG).await?;
-                anyhow::Ok((name, file))
+                let mut fetch = self.request(request, Priority::Client, size)?;
+                let response = fetch.next_response().await?;
+                let (response, file) = self.save(&mut fetch, response, &budget).await?;
+                anyhow::Ok((name, response, file))
             })
             .buffer_unordered(self.parallel_requests());
-        let mut downloads = pin!(downloads);
-        let mut files = Vec::new();
-        let mut size = 0;
-        while let Some((name, file)) = downloads.try_next().await? {
-            size += file.content.len() as u64;
-            ensure!(size <= MAX_CATALOG, "catalog is larger than the limit");
-            files.push((name, file));
-        }
+        let files: Vec<_> = downloads.try_collect().await?;
+        // Only now, as downloads would time out if not polled meanwhile.
         let stored = self.blocking(move |live| {
-            let files = files
-                .iter()
-                .map(|(name, file)| (name.clone(), file.document()));
-            live.store.put_catalog(&live.repo, attrs.document(), files)
+            for (name, response, file) in files {
+                judge(response, catalog.add(&name, file))?;
+            }
+            live.store.put_catalog(&live.repo, catalog)
         });
         stored.await?;
         tracing::info!(repo = %self.repo.name, "catalog updated");
         Ok(last_modified)
     }
 
-    fn stored_attrs(&self) -> anyhow::Result<Option<Vec<u8>>> {
-        let file = self.store.find_catalog_file(&self.repo.name, ATTRS)?;
-        Ok(file.map(read_to_end).transpose()?)
+    fn has_catalog(&self) -> Result<bool, StoreError> {
+        let attrs = self.store.find_catalog_file(&self.repo.name, ATTRS)?;
+        Ok(attrs.is_some())
     }
 
     fn parallel_requests(&self) -> usize {
@@ -495,8 +504,8 @@ impl LiveRepo {
                 continue;
             };
             // Local problems, or a change of the repo, concern all of them.
-            let is_local = matches!(error.downcast_ref(),
-                Some(error) if !matches!(error, StoreError::Rejected(_)));
+            let is_local = !error.is::<FetchError>()
+                && !matches!(error.downcast_ref(), Some(StoreError::Rejected(_)));
             failures += 1;
             last_error = Some(error);
             if is_local || self.is_main_down() {
@@ -523,59 +532,49 @@ impl LiveRepo {
             return Ok(());
         }
         let request = Request::Manifest(package.fmri.clone());
-        let manifest = self.get(request, priority, MAX_MANIFEST).await?;
+        let mut fetch = self.request(request, priority, Size::AtMost(MAX_MANIFEST))?;
+        let response = fetch.next_response().await?;
+        let budget = Budget::new(MAX_MANIFEST);
+        let (response, manifest) = self.save(&mut fetch, response, &budget).await?;
         let package = package.clone();
         let stored = self.blocking(move |live| {
-            live.store
-                .put_manifest(&live.repo, &package, manifest.document())
+            let stored = live.store.put_manifest(&live.repo, &package, manifest);
+            judge(response, stored)
         });
         Ok(stored.await?)
     }
 
-    async fn get(
-        &self,
-        request: Request,
-        priority: Priority,
-        max_size: u64,
-    ) -> Result<Fetched, FetchError> {
-        let mut fetch = self.request(request, priority, Size::AtMost(max_size))?;
-        let response = fetch.next_response().await?;
-        read(&mut fetch, response).await
-    }
-}
-
-/// Reads a response completely, and asks again if it breaks off.
-async fn read(fetch: &mut Fetch, mut response: Response) -> Result<Fetched, FetchError> {
-    loop {
-        let status = response.status();
-        let content_type = response.content_type().cloned();
-        let last_modified = response.last_modified();
-        let mut content = Vec::new();
-        let error = loop {
-            match response.chunk().await {
-                Ok(Some(chunk)) => content.extend_from_slice(&chunk),
-                Ok(None) => {
-                    response.finish(Ok(()));
-                    return Ok(Fetched {
-                        status,
-                        content_type,
-                        content,
-                        last_modified,
-                    });
+    /// Saves metadata in a temporary file, and asks again if the response breaks
+    /// off. The returned response still needs a verdict on the content.
+    async fn save(
+        self: &Arc<Self>,
+        fetch: &mut Fetch,
+        mut response: Response,
+        budget: &Budget,
+    ) -> anyhow::Result<(Response, FileWriter)> {
+        loop {
+            let budget = budget.clone();
+            let writer = self.blocking(move |live| live.store.new_file(&budget));
+            let error = match receive(&mut response, writer.await?, |_| ()).await? {
+                Ok(mut writer) => {
+                    writer.last_modified = response.last_modified();
+                    return Ok((response, writer));
                 }
-                Err(error) => break error,
-            }
-        };
-        response = match fetch.next_response().await {
-            Err(FetchError::NoSource(_)) => return Err(error),
-            result => result?,
-        };
+                Err(error) => error,
+            };
+            response = match fetch.next_response().await {
+                Err(FetchError::NoSource(_)) => return Err(error.into()),
+                result => result?,
+            };
+        }
     }
 }
 
-fn read_to_end(mut file: std::fs::File) -> std::io::Result<Vec<u8>> {
+async fn read(response: &mut Response) -> Result<Vec<u8>, FetchError> {
     let mut content = Vec::new();
-    std::io::Read::read_to_end(&mut file, &mut content)?;
+    while let Some(chunk) = response.chunk().await? {
+        content.extend_from_slice(&chunk);
+    }
     Ok(content)
 }
 

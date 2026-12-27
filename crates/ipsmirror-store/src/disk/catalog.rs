@@ -2,28 +2,14 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
-use super::{Disk, Temp, crash_point, list, open_exact, remove_or_warn, sync_dir, write_document};
-use crate::error::AtPath;
-use crate::{Document, RepoName, Result};
+use super::{Disk, Temp, list, open_exact, remove_or_warn};
+use crate::{RepoName, Result};
 
 /// Catalogs, which are kept in numbered directories
 impl Disk {
-    pub(crate) fn write_catalog(&self, files: &BTreeMap<&str, &Document>) -> Result<Temp> {
-        let temp = Temp::dir(&self.tmp())?;
-        for (name, document) in files {
-            let path = temp.path().join(name);
-            let file = File::create_new(&path).at(&path)?;
-            write_document(file, document).at(&path)?;
-            crash_point("catalog file written");
-        }
-        sync_dir(temp.path())?;
-        Ok(temp)
-    }
-
     /// Moves a catalog to its place, and returns its new number.
     pub(crate) fn place_catalog(&self, temp: Temp, repo: &RepoName) -> Result<i64> {
         let relative = Path::new(&repo.dir_name()).join("catalog");

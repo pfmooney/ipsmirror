@@ -5,11 +5,11 @@
 //! Tests of fetching from fake sources. Timeouts are not waited for, but
 //! skipped.
 
-#[expect(dead_code, reason = "not everything is needed here")]
 #[path = "../../../crates/ipsmirror-fetch/tests/fake/mod.rs"]
 pub mod fake;
 
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::time::Duration;
 
@@ -113,8 +113,8 @@ impl Site {
         let repo = store.db().repo(&repo).unwrap();
         for package in store.db().missing_manifests(&repo.name).unwrap() {
             let manifest = self.manifest(package.fmri.stem());
-            let document = document(&manifest, MODIFIED_SECONDS);
-            store.put_manifest(&repo, &package, document).unwrap();
+            let writer = written(store, &manifest, MODIFIED_SECONDS);
+            store.put_manifest(&repo, &package, writer).unwrap();
         }
     }
 }
@@ -273,6 +273,11 @@ impl TestServer {
         let state = self.store().db().refresh_state(&REPO.parse().unwrap());
         state.unwrap().last_error
     }
+}
+
+fn temporary_files(state: &TempDir) -> Vec<PathBuf> {
+    let entries = std::fs::read_dir(state.path().join("tmp")).unwrap();
+    entries.map(|entry| entry.unwrap().path()).collect()
 }
 
 /// The paths requested from a source so far, without those of probes.
@@ -821,10 +826,93 @@ async fn incomplete_catalog_is_not_stored() {
         false => other.reply(path),
     };
     let main = FakeServer::start(mixed).await;
-    let (_state, server) = start("", Some(&old), &main.url, &[]).await;
+    let (state, server) = start("", Some(&old), &main.url, &[]).await;
     let outcome = server.try_get(ATTRS).await;
     assert_eq!(outcome, Outcome::complete(&attrs(&old.base())));
     assert!(server.last_error().unwrap().contains("catalog.base.C"));
+    assert!(temporary_files(&state).is_empty());
+}
+
+#[tokio::test]
+async fn invalid_attrs_are_not_followed() {
+    let site = Site::new(&["a"], &[]);
+    let mut attrs = attrs(&site.base());
+    // In the signature.
+    let index = attrs.len() - 5;
+    attrs[index] ^= 1;
+    let main = FakeServer::start(move |_| Reply::ok(attrs.clone())).await;
+    let (state, server) = start("", None, &main.url, &[]).await;
+    assert_eq!(server.try_get(ATTRS).await.status, 503);
+    assert_eq!(requests(&main), [ATTRS]);
+    assert!(temporary_files(&state).is_empty());
+}
+
+/// None of the files is too large, or ever complete.
+#[tokio::test]
+async fn too_large_catalog_fails_early() {
+    let main = FakeServer::start(|path| match path.ends_with("attrs") {
+        true => Reply::ok(sign(json!({
+            "parts": {"catalog.base.C": {}, "catalog.x.C": {}, "catalog.y.C": {}},
+            "updates": {},
+            "version": 1,
+        }))),
+        false => Reply::ok(vec![b' '; 900 * 1024]).without_length().stalled(),
+    })
+    .await;
+    let old = Site::new(&["a"], &[]);
+    let (state, server) = start("", Some(&old), &main.url, &[]).await;
+    let outcome = promptly(server.try_get(ATTRS)).await;
+    assert_eq!(outcome, Outcome::complete(&attrs(&old.base())));
+    assert_eq!(server.last_error().unwrap(), "size limit exceeded");
+    assert_eq!(requests(&main).len(), 4);
+    until(|| temporary_files(&state).is_empty()).await;
+}
+
+/// Even a complete response only counts for a source if it is correct.
+#[tokio::test]
+async fn bad_metadata_counts_against_its_source() {
+    let files: [&[u8]; 4] = [b"1", b"2", b"3", b"4"];
+    let site = Site::new(&["a", "wrong"], &files);
+    let is_wrong = Arc::new(AtomicBool::new(true));
+    let main = {
+        let (site, is_wrong) = (site.clone(), is_wrong.clone());
+        FakeServer::start(move |path| {
+            match path.contains("wrong") && is_wrong.load(Ordering::Relaxed) {
+                true => Reply::ok("wrong"),
+                false => site.reply(path),
+            }
+        })
+        .await
+    };
+    let mirror = site.clone();
+    let mirror = FakeServer::start(move |path| mirror.reply(path).slow(1, 0)).await;
+    let (state, server) = start("", None, &main.url, &[&mirror]).await;
+    assert_eq!(server.get(ATTRS).await.status, 200);
+    until(|| server.missing_manifests().len() == 1).await;
+
+    let get = async |file| server.try_get(&file_path(file)).await;
+    let is_sent_to_main = |file| requests(&main).contains(&file_path(file));
+    // New sources go first. This one then has a latency of a second.
+    assert_eq!(get(files[0]).await, Outcome::complete(files[0]));
+    assert!(!is_sent_to_main(files[0]));
+
+    let wrong = manifest_path("wrong");
+    assert_eq!(server.try_get(&wrong).await.status, 503);
+    assert_eq!(get(files[1]).await, Outcome::complete(files[1]));
+    assert!(!is_sent_to_main(files[1]));
+
+    is_wrong.store(false, Ordering::Relaxed);
+    assert_eq!(server.try_get(&wrong).await.status, 200);
+    assert_eq!(get(files[2]).await, Outcome::complete(files[2]));
+    assert!(is_sent_to_main(files[2]));
+
+    // Local problems say nothing about a source.
+    let (dir, elsewhere) = (state.path().join("files"), state.path().join("elsewhere"));
+    std::fs::rename(&dir, &elsewhere).unwrap();
+    assert_ne!(get(files[3]).await, Outcome::complete(files[3]));
+    std::fs::rename(&elsewhere, &dir).unwrap();
+    assert_eq!(get(files[3]).await, Outcome::complete(files[3]));
+    assert!(requests(&main).ends_with(&[file_path(files[3]), file_path(files[3])]));
 }
 
 /// Starts a server that fetches 20 manifests, up to two at a time, and a source
@@ -872,6 +960,16 @@ async fn sources_change_while_fetching_manifests() {
     let sources = sources(&main.url, &[]);
     let repo = REPO.parse().unwrap();
     server.store().db().set_sources(&repo, &sources).unwrap();
+    main.reply(100);
+    settle().await;
+    assert!(requests(&main).len() < 10);
+    assert_eq!(server.missing_manifests().len(), 20);
+}
+
+#[tokio::test]
+async fn local_problems_stop_fetching_manifests() {
+    let (state, server, main, _) = start_fetching_manifests().await;
+    std::fs::remove_dir_all(state.path().join("tmp")).unwrap();
     main.reply(100);
     settle().await;
     assert!(requests(&main).len() < 10);

@@ -15,7 +15,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use ips_catalog::{CatalogFile, Package};
+use ips_catalog::Package;
 use ips_manifest::Payload;
 use ips_types::{Digest, Fmri, HashAlgorithm, Hasher};
 use rusqlite::Connection;
@@ -61,9 +61,8 @@ fn plain_payload(content: &[u8]) -> Payload {
 }
 
 fn put_file(store: &Store, repo: &RepoName, payload: &Payload, data: &[u8]) -> Result<()> {
-    let mut writer = store.new_file(repo, &payload.name)?;
-    writer.write_all(data).unwrap();
-    store.commit_file(writer)
+    let wanted = store.wanted_file(repo, &payload.name)?;
+    store.commit_file(&wanted, written(store, data))
 }
 
 fn find_file(store: &Store, repo: &RepoName, payload: &Payload) -> Option<Vec<u8>> {
@@ -84,11 +83,15 @@ fn repo(name: &str) -> RepoName {
     name.parse().unwrap()
 }
 
-fn document(content: &[u8]) -> Document<'_> {
-    Document {
-        content,
-        last_modified: Some(UNIX_EPOCH + Duration::from_secs(1_800_000_000)),
-    }
+const MODIFIED: Duration = Duration::from_secs(1_800_000_000);
+
+/// A completely received file.
+fn written(store: &Store, content: &[u8]) -> FileWriter {
+    let budget = Budget::new(content.len() as u64);
+    let mut writer = store.new_file(&budget).unwrap();
+    writer.write_all(content).unwrap();
+    writer.last_modified = Some(UNIX_EPOCH + MODIFIED);
+    writer
 }
 
 fn manifest(fmri: &str, payloads: &[Payload]) -> Vec<u8> {
@@ -125,7 +128,7 @@ fn put_package(store: &Store, repo: &RepoName, fmri: &str, payloads: &[Payload])
         .put_manifest(
             &current(store, repo),
             &package(fmri, &manifest),
-            document(&manifest),
+            written(store, &manifest),
         )
         .unwrap();
 }
@@ -193,9 +196,19 @@ impl Catalog {
     }
 
     fn put(&self, store: &Store, repo: &RepoName) -> Result<()> {
-        let name: CatalogFile = "catalog.base.C".parse().unwrap();
-        let repo = store.db().repo(repo)?;
-        store.put_catalog(&repo, document(&self.attrs), [(name, document(&self.base))])
+        self.put_as(store, &store.db().repo(repo)?)
+    }
+
+    fn put_as(&self, store: &Store, repo: &Repo) -> Result<()> {
+        // Nothing is left to do if it is the current one.
+        if let Some(mut new) = store.new_catalog(&repo.name, written(store, &self.attrs))? {
+            new.add(
+                &"catalog.base.C".parse().unwrap(),
+                written(store, &self.base),
+            )?;
+            store.put_catalog(repo, new)?;
+        }
+        Ok(())
     }
 }
 
@@ -287,9 +300,7 @@ fn open() -> (TempDir, Store) {
 #[test]
 fn only_one_user() {
     let (dir, store) = open();
-    let payload = payload(b"a", b"b");
-    let repo = add_repo(&store, "r", std::slice::from_ref(&payload));
-    let writer = store.new_file(&repo, &payload.name).unwrap();
+    let writer = written(&store, b"a");
     assert!(matches!(
         Store::open(dir.path(), true),
         Err(Error::InUse(_))

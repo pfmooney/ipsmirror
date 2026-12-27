@@ -29,21 +29,10 @@ mod store;
 mod tests;
 mod verify;
 
-use std::time::SystemTime;
-
 pub use db::{
     Database, FileFilter, FileId, FileInfo, RefreshState, Repo, RepoStatus, Sources, Status,
 };
-pub use disk::{Disk, DiskFile, FileWriter};
+pub use disk::{Budget, Disk, DiskFile, FileWriter};
 pub use error::{Error, Rejection, Result};
 pub use names::{FileKey, RepoName, RepoNameError};
-pub use store::Store;
-
-/// Metadata as received from upstream: a manifest or a catalog file.
-#[derive(Debug, Clone, Copy)]
-pub struct Document<'a> {
-    pub content: &'a [u8],
-    /// The `Last-Modified` header. It becomes the modification time of the
-    /// file, which is the time of the download otherwise.
-    pub last_modified: Option<SystemTime>,
-}
+pub use store::{NewCatalog, Store, WantedFile};

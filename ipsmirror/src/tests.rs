@@ -17,7 +17,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use ips_catalog::CatalogPart;
 use ips_types::{HashAlgorithm, Hasher};
-use ipsmirror_store::{Document, RepoName, Sources, Store};
+use ipsmirror_store::{Budget, FileWriter, RepoName, Sources, Store};
 use serde_json::{Map, Value, json};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -42,11 +42,13 @@ const MODIFIED: &str = "Sun, 20 Dec 2026 22:44:29 GMT";
 
 const MODIFIED_SECONDS: u64 = 1_797_806_669;
 
-fn document(content: &[u8], modified: u64) -> Document<'_> {
-    Document {
-        content,
-        last_modified: Some(UNIX_EPOCH + Duration::from_secs(modified)),
-    }
+/// A completely received file.
+fn written(store: &Store, content: &[u8], modified: u64) -> FileWriter {
+    let budget = Budget::new(content.len() as u64);
+    let mut writer = store.new_file(&budget).unwrap();
+    writer.write_all(content).unwrap();
+    writer.last_modified = Some(UNIX_EPOCH + Duration::from_secs(modified));
+    writer
 }
 
 /// Adds a signature, as catalog files need it.
@@ -82,11 +84,14 @@ fn add_repo(store: &Store, name: &str) -> RepoName {
 }
 
 fn put_catalog(store: &Store, repo: &RepoName, base: &[u8], modified: u64) {
-    let part = ("catalog.base.C".parse().unwrap(), document(base, modified));
+    let attrs = written(store, &attrs(base), modified);
+    let Some(mut catalog) = store.new_catalog(repo, attrs).unwrap() else {
+        return; // It is already the current one.
+    };
+    let name = "catalog.base.C".parse().unwrap();
+    catalog.add(&name, written(store, base, modified)).unwrap();
     let repo = store.db().repo(repo).unwrap();
-    store
-        .put_catalog(&repo, document(&attrs(base), modified), [part])
-        .unwrap();
+    store.put_catalog(&repo, catalog).unwrap();
 }
 
 /// Adds the catalog, one manifest, and one of its two files.
@@ -103,13 +108,13 @@ fn fill(store: &Store, repo: &RepoName) {
         .put_manifest(
             &store.db().repo(repo).unwrap(),
             &package,
-            document(MANIFEST, MODIFIED_SECONDS),
+            written(store, MANIFEST, MODIFIED_SECONDS),
         )
         .unwrap();
     let name = FILE_PATH.rsplit('/').next().unwrap().parse().unwrap();
-    let mut writer = store.new_file(repo, &name).unwrap();
-    writer.write_all(FILE).unwrap();
-    store.commit_file(writer).unwrap();
+    let wanted = store.wanted_file(repo, &name).unwrap();
+    let writer = written(store, FILE, MODIFIED_SECONDS);
+    store.commit_file(&wanted, writer).unwrap();
 }
 
 struct TestServer {
@@ -270,7 +275,8 @@ async fn conditional_requests() {
 
     // The source went back to an older catalog.
     let repo = REPO.parse().unwrap();
-    put_catalog(server.store(), &repo, BASE, MODIFIED_SECONDS - 1);
+    let base = sign(json!({"omnios": {"x": [{"version": "1,5.11"}]}}));
+    put_catalog(server.store(), &repo, &base, MODIFIED_SECONDS - 1);
     let header = format!("If-Modified-Since: {MODIFIED}\r\n");
     let reply = server.request("GET", &path, &header).await;
     assert_eq!(reply.status, 200);

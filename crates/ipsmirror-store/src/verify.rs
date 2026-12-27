@@ -5,17 +5,21 @@
 //! Checks of downloaded data, before it is stored
 
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::io::{self, Read};
+use std::path::Path;
 
-use ips_catalog::{CatalogAttrs, CatalogFile, CatalogPart, Package};
+use flate2::read::MultiGzDecoder;
+use ips_catalog::{CatalogAttrs, CatalogFile, CatalogPart, FileInfo, Package};
 use ips_manifest::Manifest;
 use ips_types::{ContentHash, Digest, Fmri, HashAlgorithm, Hasher};
 
-use crate::{Document, Rejection, Result};
+use crate::error::AtPath;
+use crate::{Rejection, Result};
 
 pub(crate) const ATTRS: &str = "catalog.attrs";
 /// The part that lists all packages.
-const BASE: &str = "catalog.base.C";
+pub(crate) const BASE: &str = "catalog.base.C";
 
 /// The hashes of one piece of data, as far as they are known.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -181,16 +185,48 @@ impl Requirement {
     }
 }
 
-/// Checks a manifest, and returns it with its actual hash.
+/// Checks a complete file. If size and hashes of its content were needed for
+/// this, they are returned.
+pub(crate) fn check_file(
+    requirements: &[Requirement],
+    file: &Measured,
+    path: &Path,
+) -> Result<Option<Measured>> {
+    let accepted = |content| requirements.iter().any(|r| r.accepts(file, content));
+    if accepted(None) {
+        return Ok(None);
+    }
+    if accepted(Some(file)) {
+        return Ok(Some(file.clone()));
+    }
+
+    // The largest acceptable size limits what a small file can expand to.
+    // Where it is unknown, only time is at stake, as the output is not kept.
+    let content_sizes = requirements
+        .iter()
+        .filter(|r| r.needs_content())
+        .map(|r| r.content.size.unwrap_or(u64::MAX));
+    let Some(max_size) = content_sizes.max() else {
+        return Err(Rejection::Mismatch.into());
+    };
+    let compressed = File::open(path).at(path)?;
+    let content = MultiGzDecoder::new(compressed).take(max_size.saturating_add(1));
+    match Measured::read(content) {
+        Ok(content) if accepted(Some(&content)) => Ok(Some(content)),
+        // Errors of the system have a code, those of the decoder do not.
+        Err(error) if error.raw_os_error().is_some() => Err(error).at(path),
+        _ => Err(Rejection::Mismatch.into()),
+    }
+}
+
+/// Checks a manifest, given with its actual hashes.
 pub(crate) fn check_manifest(
     package: &Package,
     content: &[u8],
-) -> Result<(Manifest, ContentHash), Rejection> {
-    let mut hasher = Hasher::new(HashAlgorithm::Sha1);
-    hasher.update(content);
-    let sha1 = hasher.finish();
+    actual: &Digests,
+) -> Result<Manifest, Rejection> {
     let expected = package.manifest_digest.as_ref();
-    if expected.is_some_and(|expected| *expected != sha1) {
+    if expected.is_some_and(|expected| Some(expected.value()) != actual.sha1.as_ref()) {
         return Err(Rejection::Mismatch);
     }
     let manifest = Manifest::parse(str::from_utf8(content)?.lines())?;
@@ -202,33 +238,27 @@ pub(crate) fn check_manifest(
         None if expected.is_some() => {}
         _ => return Err(Rejection::WrongPackage),
     }
-    Ok((manifest, sha1.value().clone()))
+    Ok(manifest)
 }
 
-/// Checks a catalog, and returns the packages it lists.
-pub(crate) fn check_catalog(
-    attrs: &Document,
-    files: &BTreeMap<CatalogFile, Document>,
-) -> Result<Vec<Package>, Rejection> {
-    check_signature(ATTRS, attrs, None)?;
-    let listed = CatalogAttrs::parse(attrs.content)?.files;
-    for (name, document) in files {
-        let info = listed
-            .get(name)
-            .ok_or_else(|| Rejection::UnlistedFile(name.to_string()))?;
-        check_signature(name.as_str(), document, info.signature.as_ref())?;
-    }
-    for name in listed.keys() {
-        if name.as_str().starts_with("catalog.") && !files.contains_key(name) {
-            return Err(Rejection::MissingPart(name.to_string()));
-        }
-    }
+/// Checks `catalog.attrs`, and returns the files it lists.
+pub(crate) fn check_attrs(content: &[u8]) -> Result<BTreeMap<CatalogFile, FileInfo>, Rejection> {
+    check_signature(ATTRS, content, None)?;
+    Ok(CatalogAttrs::parse(content)?.files)
+}
 
-    let (_, base) = files
-        .iter()
-        .find(|(name, _)| name.as_str() == BASE)
-        .ok_or_else(|| Rejection::MissingPart(BASE.to_owned()))?;
-    let part = CatalogPart::parse(base.content)?;
+/// Checks another file of a catalog. For the one that lists all packages, these
+/// are returned.
+pub(crate) fn check_catalog_file(
+    name: &CatalogFile,
+    content: &[u8],
+    info: &FileInfo,
+) -> Result<Option<Vec<Package>>, Rejection> {
+    check_signature(name.as_str(), content, info.signature.as_ref())?;
+    if name.as_str() != BASE {
+        return Ok(None);
+    }
+    let part = CatalogPart::parse(content)?;
     let valid = part.packages().filter_map(|package| {
         package
             .inspect_err(|error| {
@@ -239,15 +269,11 @@ pub(crate) fn check_catalog(
             })
             .ok()
     });
-    Ok(valid.collect())
+    Ok(Some(valid.collect()))
 }
 
-fn check_signature(
-    name: &str,
-    document: &Document,
-    listed: Option<&Digest>,
-) -> Result<(), Rejection> {
-    ips_catalog::verify(document.content, listed)
+fn check_signature(name: &str, content: &[u8], listed: Option<&Digest>) -> Result<(), Rejection> {
+    ips_catalog::verify(content, listed)
         .map(|_| ())
         .map_err(|source| Rejection::Signature {
             file: name.to_owned(),

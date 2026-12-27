@@ -21,7 +21,7 @@ use rusqlite::{
     Connection, ErrorCode, OptionalExtension, Row, Transaction, TransactionBehavior, params,
 };
 
-use crate::{Document, Error, RepoName, Result};
+use crate::{Error, RepoName, Result};
 
 pub(crate) use packages::ManifestRow;
 pub use query::{FileFilter, FileId, FileInfo, RefreshState, RepoStatus, Status};
@@ -208,7 +208,7 @@ impl Database {
         &self,
         repo: &Repo,
         number: i64,
-        files: &BTreeMap<&str, &Document>,
+        sizes: &BTreeMap<String, u64>,
         packages: &[Package],
     ) -> Result<()> {
         self.durable_transaction(|tx| {
@@ -219,8 +219,8 @@ impl Database {
                 [number, repo_id],
             )?;
             let mut insert = tx.prepare_cached("INSERT INTO catalog_file VALUES (?, ?, ?)")?;
-            for (name, document) in files {
-                insert.execute(params![repo_id, name, document.content.len()])?;
+            for (name, size) in sizes {
+                insert.execute(params![repo_id, name, size])?;
             }
             let mut insert =
                 tx.prepare_cached("INSERT OR REPLACE INTO catalog_package VALUES (?, ?, ?, ?, ?)")?;

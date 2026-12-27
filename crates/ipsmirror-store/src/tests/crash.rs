@@ -129,10 +129,10 @@ fn act(store: &Store, action: &str) -> Result<()> {
     match action {
         "write file" => {
             let payload = payload(b"x", b"x");
-            let mut writer = store.new_file(&repo, &payload.name)?;
-            writer.write_all(b"x").unwrap();
+            let wanted = store.wanted_file(&repo, &payload.name)?;
+            let writer = written(store, b"x");
             reached("file written");
-            store.commit_file(writer)
+            store.commit_file(&wanted, writer)
         }
         "add variant" => {
             put_content(store, 1, 1);
@@ -194,7 +194,6 @@ fn killed_at_every_point() {
 #[test]
 fn killed_while_replacing_a_catalog() {
     for (point, expected) in [
-        ("catalog file written", old_catalog()),
         ("renamed", old_catalog()),
         ("catalog in place", old_catalog()),
         ("catalog switched", new_catalog()),

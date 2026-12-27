@@ -42,7 +42,9 @@ fn readable_while_written() {
     let data = gzip(CONTENT, 6);
     let payload = payload(CONTENT, &data);
     let repo = add_repo(&store, "r", std::slice::from_ref(&payload));
-    let mut writer = store.new_file(&repo, &payload.name).unwrap();
+    let wanted = store.wanted_file(&repo, &payload.name).unwrap();
+    let budget = Budget::new(data.len() as u64);
+    let mut writer = store.new_file(&budget).unwrap();
     let mut reader = writer.reader().unwrap();
     let mut seen = Vec::new();
 
@@ -50,7 +52,7 @@ fn readable_while_written() {
     reader.read_to_end(&mut seen).unwrap();
     assert_eq!(seen.len() as u64, writer.written());
     writer.write_all(&data[10..]).unwrap();
-    store.commit_file(writer).unwrap();
+    store.commit_file(&wanted, writer).unwrap();
     reader.read_to_end(&mut seen).unwrap();
     assert_eq!(seen, data);
 }
@@ -58,13 +60,23 @@ fn readable_while_written() {
 #[test]
 fn dropped_writer_leaves_nothing() {
     let (_dir, store) = open();
-    let payload = payload(CONTENT, CONTENT);
-    let repo = add_repo(&store, "r", std::slice::from_ref(&payload));
-    let mut writer = store.new_file(&repo, &payload.name).unwrap();
-    writer.write_all(b"some").unwrap();
+    let writer = written(&store, b"some");
     assert_eq!(entries(&path(&store, "tmp")), 1);
     drop(writer);
     check_invariants(&store);
+}
+
+#[test]
+fn writers_share_a_budget() {
+    let (_dir, store) = open();
+    let budget = Budget::new(10);
+    let mut writers = [(); 2].map(|()| store.new_file(&budget).unwrap());
+    writers[0].write_all(b"12345").unwrap();
+    writers[1].write_all(b"1234").unwrap();
+    let error = writers[0].write_all(b"12").unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::FileTooLarge);
+    assert_eq!(writers[0].written(), 5);
+    writers[1].write_all(b"1").unwrap();
 }
 
 #[test]
@@ -97,9 +109,7 @@ fn rejects_wrong_sizes() {
 
     wrong.compressed_size = Some(data.len() as u64 - 1);
     let repo = add_repo(&store, "short", std::slice::from_ref(&wrong));
-    let mut writer = store.new_file(&repo, &wrong.name).unwrap();
-    let error = writer.write_all(&data).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::FileTooLarge);
+    assert!(is_mismatch(put_file(&store, &repo, &wrong, &data)));
 
     let mut wrong = plain_payload(CONTENT);
     wrong.size = Some(CONTENT.len() as u64 - 1);
@@ -114,16 +124,20 @@ fn expected_sizes() {
         compressed_size: size,
         ..payload(CONTENT, CONTENT)
     };
-    for (name, sizes, expected) in [
-        ("one", &[Some(5)][..], Some(5)),
-        ("different", &[Some(5), Some(6)], None),
-        ("partly", &[Some(5), None], None),
-        ("unknown", &[None], None),
+    for (name, sizes, exact, max) in [
+        ("one", &[Some(5)][..], Some(5), Some(5)),
+        ("different", &[Some(5), Some(6)], None, Some(6)),
+        ("partly", &[Some(5), None], None, None),
+        ("unknown", &[None], None, None),
     ] {
         let payloads: Vec<_> = sizes.iter().map(|size| sized(*size)).collect();
         let repo = add_repo(&store, name, &payloads);
-        let writer = store.new_file(&repo, &payloads[0].name).unwrap();
-        assert_eq!(writer.expected_size(), expected, "{name}");
+        let wanted = store.wanted_file(&repo, &payloads[0].name).unwrap();
+        assert_eq!(
+            (wanted.exact_size(), wanted.max_size()),
+            (exact, max),
+            "{name}"
+        );
     }
 }
 

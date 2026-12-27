@@ -2,8 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Everything about files on disk: layout, durable changes, and verification
-//! of contents while they are written. Knows nothing about the database.
+//! Everything about files on disk: layout, durable changes, and measuring
+//! contents while they are written. Knows nothing about the database.
 
 mod catalog;
 mod writer;
@@ -14,13 +14,12 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use ips_types::{ContentHash, Fmri};
+use ips_types::Fmri;
 
 use crate::error::AtPath;
-use crate::verify::Requirement;
-use crate::{Document, Error, FileKey, RepoName, Result};
+use crate::{Error, FileKey, RepoName, Result};
 
-pub use writer::FileWriter;
+pub use writer::{Budget, FileWriter};
 
 const LAYOUT_VERSION: &str = "1\n";
 
@@ -104,17 +103,20 @@ impl Disk {
     }
 }
 
-/// Package contents
+/// Temporary files
 impl Disk {
-    pub(crate) fn new_file(
-        &self,
-        name: ContentHash,
-        requirements: Vec<Requirement>,
-    ) -> Result<FileWriter> {
+    pub(crate) fn new_file(&self, budget: &Budget) -> Result<FileWriter> {
         let (temp, file) = Temp::file(&self.tmp())?;
-        Ok(FileWriter::new(name, requirements, temp, file))
+        Ok(FileWriter::new(temp, file, budget.clone()))
     }
 
+    pub(crate) fn new_dir(&self) -> Result<Temp> {
+        Temp::dir(&self.tmp())
+    }
+}
+
+/// Package contents
+impl Disk {
     pub(crate) fn place_file(&self, temp: Temp, key: &FileKey) -> Result<()> {
         temp.move_to(&self.files_dir(), &file_path(key))
     }
@@ -143,12 +145,6 @@ impl Disk {
 
 /// Manifests, which are identified by an FMRI with publisher and version
 impl Disk {
-    pub(crate) fn write_manifest(&self, document: &Document) -> Result<Temp> {
-        let (temp, file) = Temp::file(&self.tmp())?;
-        write_document(file, document).at(temp.path())?;
-        Ok(temp)
-    }
-
     pub(crate) fn place_manifest(&self, temp: Temp, repo: &RepoName, fmri: &Fmri) -> Result<()> {
         let relative = Path::new(&repo.dir_name())
             .join("manifests")
@@ -237,15 +233,6 @@ fn parse_manifest_path(path: &Path) -> Option<Fmri> {
     (manifest_path(&fmri) == path).then_some(fmri)
 }
 
-/// Writes and syncs a file, which gets the original modification time.
-fn write_document(mut file: File, document: &Document) -> io::Result<()> {
-    file.write_all(document.content)?;
-    if let Some(time) = document.last_modified {
-        file.set_modified(time)?;
-    }
-    file.sync_all()
-}
-
 /// A temporary file or directory, deleted on drop unless it was moved.
 #[derive(Debug)]
 pub(crate) struct Temp {
@@ -272,8 +259,17 @@ impl Temp {
         tmp.join(format!("{}-{count}", process::id()))
     }
 
-    fn path(&self) -> &Path {
+    pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn read(&self) -> Result<Vec<u8>> {
+        fs::read(&self.path).at(&self.path)
+    }
+
+    /// Durably moves this into a temporary directory.
+    pub fn move_into(self, dir: &Self, name: &str) -> Result<()> {
+        self.move_to(&dir.path, Path::new(name))
     }
 
     /// Durably moves this to `base/relative`, creating missing directories.

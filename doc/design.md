@@ -32,9 +32,16 @@ metadata operations reach it instead of the upstream repository.
   The cooldown also starts when a check fails, unless no catalog is stored yet,
   as there would be nothing to serve meanwhile. With a timeout of 0, the last good
   catalog is always served at once, and the check runs in the background.
-- **Catalog commit**: download to a temporary location, verify every part, then
-  switch to the new snapshot in one step. Catalogs are signed, so they are
-  served byte-for-byte.
+- **Catalog commit**: download to temporary files, verify every part, then switch
+  to the new snapshot in one step. Until then, the previous one stays. Nothing
+  that `catalog.attrs` lists is requested before its own signature was verified.
+  Catalogs are signed, so they are served byte-for-byte.
+- All files of a catalog share a limit of 1 GiB, which is charged as data arrives.
+  A refresh thus fails as soon as it is exceeded, no matter how many downloads run
+  in parallel. The limit is there to protect the disk. OmniOS core needs 1.1 kB
+  per package version, so there is room for almost a million of these.
+- To verify and parse metadata, a file is read into memory as a whole, but only
+  one at a time for each repo.
 - The upstream `Last-Modified` of metadata is kept as the modification time of
   the stored file and passed on, as clients use it for conditional requests.
 - **Manifests** are fetched eagerly in the background after a catalog change,
@@ -60,8 +67,10 @@ metadata operations reach it instead of the upstream repository.
 - All hashes a manifest lists for those bytes are checked, SHA-2 as well as
   SHA-1. A server-wide setting, on by default, controls the SHA-2 checks. When
   off, they are skipped wherever a SHA-1 hash covers the same bytes.
-- Commit sequence: write to temp, verify, fsync, rename. Leftover temporary
-  files are removed at startup.
+- Package files, manifests and catalog files are all stored in the same way: write
+  to temp under a size limit, fsync, verify, rename. A temporary file is deleted
+  if anything goes wrong or the download is cancelled, and leftovers of a crash at
+  startup. Only search results, which are not stored, are collected in memory.
 - Files are named by the hash of their *uncompressed* content, but clients
   verify the hash of the *compressed* bytes. Two repos could thus need different
   bytes under one name. This is detected, and a separate variant is kept, as
@@ -98,6 +107,9 @@ to transfer a file of that size, so latency decides for small files, and
 throughput for large ones. Duplicate requests are combined, and content is
 streamed to the client while it is stored.
 
+- A response counts for or against its source once the store has verified the
+  content, so one that is complete but wrong is a failure. Local problems, or a
+  change of the repo meanwhile, say nothing about the source.
 - There is no minimum speed. A source that turns out to be slow is avoided for new
   requests as long as there is a faster one, but still used if it is the only one.
   Only a transfer that receives nothing at all for a while is given up.

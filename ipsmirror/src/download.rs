@@ -2,18 +2,17 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Package files, which are stored and sent to clients at the same time
+//! Downloads to the store, and package files that are sent to clients meanwhile
 
-use std::error::Error;
 use std::fs::File;
-use std::io::{self, ErrorKind, Write as _};
+use std::io::{self, Write as _};
 use std::os::unix::fs::FileExt as _;
 use std::sync::Arc;
 
 use futures_util::{Stream, stream};
 use ips_types::ContentHash;
-use ipsmirror_fetch::{Priority, Request, Response, Size};
-use ipsmirror_store::{Error as StoreError, FileWriter};
+use ipsmirror_fetch::{Error as FetchError, Priority, Request, Response, Size};
+use ipsmirror_store::{Budget, Error as StoreError, FileWriter};
 use tokio::sync::watch;
 
 use crate::mirror::{LiveRepo, Progress, blocking};
@@ -80,90 +79,86 @@ impl LiveRepo {
         if self.blocking(find).await?.is_some() {
             return Ok(());
         }
-        let mut writer = self.new_file(name).await?;
-        let size = writer.expected_size();
+        let look_up = {
+            let name = name.clone();
+            move |live: &Self| live.store.wanted_file(&live.repo.name, &name)
+        };
+        let wanted = Arc::new(self.blocking(look_up).await?);
+        let size = wanted.exact_size();
+        let max_size = wanted.max_size().unwrap_or(MAX_FILE);
         let mut fetch = self.request(
             Request::File(name.clone()),
             Priority::Client,
-            size.map_or(Size::AtMost(MAX_FILE), Size::Exactly),
+            size.map_or(Size::AtMost(max_size), Size::Exactly),
         )?;
         loop {
             let mut response = fetch.next_response().await?;
-            let verdict = self.receive(&mut response, writer, size, progress).await?;
-            match verdict {
-                Ok(()) => {
-                    response.finish(Ok(()));
-                    return Ok(());
+            let create = move |live: &Self| {
+                let writer = live.store.new_file(&Budget::new(max_size))?;
+                let file = writer.reader()?;
+                Ok::<_, StoreError>((writer, file))
+            };
+            let (writer, file) = self.blocking(create).await?;
+            let (sender, received) = watch::channel(Received::default());
+            progress.send_replace(Progress::Receiving(Attempt {
+                size: size.or(response.content_length()),
+                file: Arc::new(file),
+                received,
+            }));
+            let on_progress = |written: u64| {
+                sender.send_replace(Received {
+                    available: written.saturating_sub(1),
+                    complete: false,
+                });
+            };
+            if let Ok(writer) = receive(&mut response, writer, on_progress).await? {
+                let available = writer.written();
+                let wanted = wanted.clone();
+                let committed = self
+                    .blocking(move |live| judge(response, live.store.commit_file(&wanted, writer)));
+                match committed.await {
+                    Err(StoreError::Rejected(_)) => {}
+                    result => {
+                        result?;
+                        sender.send_replace(Received {
+                            available,
+                            complete: true,
+                        });
+                        return Ok(());
+                    }
                 }
-                Err(error) => response.finish(Err(&*error)),
             }
             progress.send_replace(Progress::Waiting);
-            writer = self.new_file(name).await?;
         }
     }
+}
 
-    async fn new_file(self: &Arc<Self>, name: &ContentHash) -> Result<FileWriter, StoreError> {
-        let name = name.clone();
-        self.blocking(move |live| live.store.new_file(&live.repo.name, &name))
-            .await
+/// Writes the body of a response to a file, and reports how much there is of it.
+/// The inner error is that of the source, the outer one a local problem or an
+/// exceeded [`Budget`].
+pub(crate) async fn receive(
+    response: &mut Response,
+    mut writer: FileWriter,
+    on_progress: impl Fn(u64),
+) -> io::Result<Result<FileWriter, FetchError>> {
+    loop {
+        let chunk = match response.chunk().await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => return Ok(Ok(writer)),
+            Err(error) => return Ok(Err(error)),
+        };
+        writer = blocking(move || writer.write_all(&chunk).map(|()| writer)).await?;
+        on_progress(writer.written());
     }
+}
 
-    /// Stores a response. The inner result tells whether it was as it should be,
-    /// the outer one whether there was a local problem.
-    async fn receive(
-        self: &Arc<Self>,
-        response: &mut Response,
-        mut writer: FileWriter,
-        size: Option<u64>,
-        progress: &watch::Sender<Progress>,
-    ) -> anyhow::Result<Result<(), Box<dyn Error + Send + Sync>>> {
-        let file;
-        (writer, file) = blocking(move || {
-            let file = writer.reader();
-            (writer, file)
-        })
-        .await;
-        let (sender, received) = watch::channel(Received::default());
-        progress.send_replace(Progress::Receiving(Attempt {
-            size: size.or(response.content_length()),
-            file: Arc::new(file?),
-            received,
-        }));
-
-        loop {
-            let chunk = match response.chunk().await {
-                Ok(Some(chunk)) => chunk,
-                Ok(None) => break,
-                Err(error) => return Ok(Err(error.into())),
-            };
-            let result;
-            (writer, result) = blocking(move || {
-                let result = writer.write_all(&chunk);
-                (writer, result)
-            })
-            .await;
-            match result {
-                Err(error) if error.kind() == ErrorKind::FileTooLarge => {
-                    return Ok(Err(error.into()));
-                }
-                result => result?,
-            }
-            sender.send_replace(Received {
-                available: writer.written().saturating_sub(1),
-                complete: false,
-            });
-        }
-
-        let available = writer.written();
-        let committed = self.blocking(move |live| live.store.commit_file(writer));
-        match committed.await {
-            Err(StoreError::Rejected(rejection)) => return Ok(Err(rejection.into())),
-            result => result?,
-        }
-        sender.send_replace(Received {
-            available,
-            complete: true,
-        });
-        Ok(Ok(()))
+/// Tells the source what the store thinks of its response. Local problems, or a
+/// change of the repository, say nothing about the source.
+pub(crate) fn judge<T>(response: Response, result: Result<T, StoreError>) -> Result<T, StoreError> {
+    match &result {
+        Ok(_) => response.finish(Ok(())),
+        Err(StoreError::Rejected(rejection)) => response.finish(Err(rejection)),
+        Err(_) => {}
     }
+    result
 }

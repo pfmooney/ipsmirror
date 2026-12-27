@@ -72,10 +72,12 @@ fn catalog_switch() {
     assert_eq!(catalogs_on_disk(&store, &repo), 1);
 
     // What was opened before stays readable.
-    assert_eq!(modified(&base), document(b"").last_modified);
+    assert_eq!(modified(&base), Some(UNIX_EPOCH + MODIFIED));
     assert_eq!(read(base), old.base);
 
     assert_eq!(attrs(&store, &repo).unwrap(), new.attrs);
+    let again = store.new_catalog(&repo, written(&store, &new.attrs));
+    assert!(again.unwrap().is_none());
     assert_eq!(store.db().missing_manifests(&repo).unwrap().len(), 2);
     assert_eq!(store.db().publishers(&repo).unwrap(), ["pub"]);
     drop(store);
@@ -124,27 +126,34 @@ fn rejects_invalid_catalogs() {
     let (_dir, store, repo) = open_with_repo();
     let good = Catalog::new(&[package(A1, b"")]);
     good.put(&store, &repo).unwrap();
+    let other = Catalog::new(&[package(B1, b"")]);
     let put = |files: &[&str]| {
-        let base = document(&good.base);
-        let files = files.iter().map(|name| (name.parse().unwrap(), base));
-        store
-            .put_catalog(&current(&store, &repo), document(&good.attrs), files)
-            .unwrap_err()
+        let attrs = written(&store, &other.attrs);
+        let mut new = store.new_catalog(&repo, attrs).unwrap().unwrap();
+        for name in files {
+            new.add(&name.parse().unwrap(), written(&store, &other.base))?;
+        }
+        store.put_catalog(&current(&store, &repo), new)
     };
     assert!(matches!(
         put(&[]),
-        Error::Rejected(Rejection::MissingPart(_))
+        Err(Error::Rejected(Rejection::MissingPart(_)))
     ));
     let error = put(&["catalog.base.C", "catalog.other.C"]);
-    assert!(matches!(error, Error::Rejected(Rejection::UnlistedFile(_))));
-
-    let mut corrupt = Catalog::new(&[package(A2, b"")]);
-    corrupt.base[10] ^= 1;
-    let error = corrupt.put(&store, &repo).unwrap_err();
     assert!(matches!(
         error,
-        Error::Rejected(Rejection::Signature { .. })
+        Err(Error::Rejected(Rejection::UnlistedFile(_)))
     ));
+
+    for index in 0..2 {
+        let mut corrupt = Catalog::new(&[package(A2, b"")]);
+        [&mut corrupt.attrs, &mut corrupt.base][index][10] ^= 1;
+        let error = corrupt.put(&store, &repo).unwrap_err();
+        assert!(matches!(
+            error,
+            Error::Rejected(Rejection::Signature { .. })
+        ));
+    }
     let error = good.put(&store, &super::repo("unknown")).unwrap_err();
     assert!(matches!(error, Error::UnknownRepo(_)));
 
@@ -186,11 +195,11 @@ fn manifest_life_cycle() {
     assert!(find().is_none());
 
     store
-        .put_manifest(&current(&store, &repo), &old, document(&text))
+        .put_manifest(&current(&store, &repo), &old, written(&store, &text))
         .unwrap();
     assert!(missing().is_empty());
     let found = find().unwrap();
-    assert_eq!(modified(&found), document(b"").last_modified);
+    assert_eq!(modified(&found), Some(UNIX_EPOCH + MODIFIED));
     assert_eq!(read(found), text);
 
     // The same version was signed again upstream.
@@ -202,7 +211,7 @@ fn manifest_life_cycle() {
     assert_eq!(missing(), std::slice::from_ref(&new));
     assert!(find().is_none());
     store
-        .put_manifest(&current(&store, &repo), &new, document(&new_text))
+        .put_manifest(&current(&store, &repo), &new, written(&store, &new_text))
         .unwrap();
     assert_eq!(read(find().unwrap()), new_text);
 
@@ -226,12 +235,14 @@ fn rejects_wrong_manifests() {
         manifest_digest: None,
         ..package(fmri, b"")
     };
-    let put =
-        |package, text| match store.put_manifest(&current(&store, &repo), &package, document(text))
-        {
-            Err(Error::Rejected(rejection)) => rejection,
-            result => panic!("{result:?}"),
-        };
+    let put = |package, text| match store.put_manifest(
+        &current(&store, &repo),
+        &package,
+        written(&store, text),
+    ) {
+        Err(Error::Rejected(rejection)) => rejection,
+        result => panic!("{result:?}"),
+    };
     assert!(matches!(put(package(A1, &text), b"x"), Rejection::Mismatch));
     assert!(matches!(
         put(package(A1, b"\xff"), b"\xff"),
@@ -244,7 +255,11 @@ fn rejects_wrong_manifests() {
     assert!(matches!(put(unlisted(A2), &text), Rejection::WrongPackage));
     assert!(matches!(put(unlisted(A1), b""), Rejection::WrongPackage));
     store
-        .put_manifest(&current(&store, &repo), &unlisted(A1), document(&text))
+        .put_manifest(
+            &current(&store, &repo),
+            &unlisted(A1),
+            written(&store, &text),
+        )
         .unwrap();
 }
 
@@ -294,7 +309,7 @@ fn invalid_payloads_are_left_out() {
         .put_manifest(
             &current(&store, &repo),
             &package(A1, &text),
-            document(&text),
+            written(&store, &text),
         )
         .unwrap();
     let count = |payload: Payload| {
@@ -492,12 +507,8 @@ fn outdated_repos() {
     let text = manifest(A1, &[]);
     let package = package(A1, &text);
     let catalog = Catalog::new(std::slice::from_ref(&package));
-    let part = "catalog.base.C".parse::<CatalogFile>().unwrap();
-    let put_catalog = |repo: &Repo| {
-        let part = (part.clone(), document(&catalog.base));
-        store.put_catalog(repo, document(&catalog.attrs), [part])
-    };
-    let put_manifest = |repo: &Repo| store.put_manifest(repo, &package, document(&text));
+    let put_catalog = |repo: &Repo| catalog.put_as(&store, repo);
+    let put_manifest = |repo: &Repo| store.put_manifest(repo, &package, written(&store, &text));
     // Changes the sources at one of the points before the final commit.
     let change_at_point = |index| {
         let (store, name) = (store.clone(), name.clone());

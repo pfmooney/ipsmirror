@@ -9,7 +9,7 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, named_params, pa
 
 use super::files::digests;
 use super::{Database, Repo, conversion_error, current_id, fmri, parsed, parsed_option, repo_id};
-use crate::verify::{Digests, Expected, Requirement};
+use crate::verify::{Digests, Expected, Measured, Requirement};
 use crate::{Error, RepoName, Result};
 
 pub(crate) struct ManifestRow {
@@ -108,8 +108,7 @@ impl Database {
         repo: &Repo,
         fmri: &Fmri,
         manifest: &Manifest,
-        sha1: &ContentHash,
-        size: usize,
+        file: &Measured,
     ) -> Result<()> {
         let version = fmri.version();
         let published = version.and_then(|version| version.timestamp());
@@ -132,8 +131,8 @@ impl Database {
                 ":version": version.map(ToString::to_string),
                 ":publisher": fmri.publisher(),
                 ":published": published.map(|time| time.to_string()),
-                ":size": size,
-                ":sha1": sha1.as_str(),
+                ":size": file.size,
+                ":sha1": file.digests.sha1.as_ref().map(ContentHash::as_str),
             })?;
             insert_payloads(tx, tx.last_insert_rowid(), manifest.payloads())
         })

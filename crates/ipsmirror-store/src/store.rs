@@ -4,17 +4,21 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use ips_catalog::{CatalogFile, Package};
 use ips_types::{ContentHash, Fmri};
 
 use crate::claims::{Claims, Subject};
 use crate::db::ManifestRow;
-use crate::disk::crash_point;
-use crate::verify::{ATTRS, Requirement, check_catalog, check_manifest};
+use crate::disk::{Temp, crash_point};
+use crate::error::AtPath;
+use crate::verify::{
+    ATTRS, BASE, Measured, Requirement, check_attrs, check_catalog_file, check_file, check_manifest,
+};
 use crate::{
-    Database, Disk, Document, Error, FileId, FileInfo, FileKey, FileWriter, Repo, RepoName, Result,
+    Budget, Database, Disk, Error, FileId, FileInfo, FileKey, FileWriter, Rejection, Repo,
+    RepoName, Result,
 };
 
 /// The state of the server: files on disk, and the database about them.
@@ -34,8 +38,8 @@ pub struct Store {
     db: Database,
     check_sha2: bool,
     /// Whose files are being moved into place or removed, together with their
-    /// rows. Data is written and verified before that. Lookups only make a
-    /// claim if a file is not as expected.
+    /// rows. Data is written before that. Lookups only make a claim if a file is
+    /// not as expected.
     claims: Claims,
 }
 
@@ -70,6 +74,11 @@ impl Store {
         &self.disk
     }
 
+    /// Starts storing anything: a package file, a manifest or a catalog file.
+    pub fn new_file(&self, budget: &Budget) -> Result<FileWriter> {
+        self.disk.new_file(budget)
+    }
+
     /// Removes a repository with its catalog and manifests. Package contents
     /// are kept, but may then be [unused](crate::FileFilter::unused).
     pub fn remove_repo(&self, repo: &RepoName) -> Result<()> {
@@ -83,33 +92,38 @@ impl Store {
 
 /// Package contents
 impl Store {
-    /// Starts storing a file, which has to be as the stored manifests of the
-    /// repository describe it. If they disagree, any of them will do.
+    /// Looks up what a file has to be like, according to the stored manifests of
+    /// the repository. If they disagree, any of them will do.
     ///
     /// Without a manifest that has a usable hash for it, this fails with
     /// [`Error::Unverifiable`].
-    pub fn new_file(&self, repo: &RepoName, name: &ContentHash) -> Result<FileWriter> {
+    pub fn wanted_file(&self, repo: &RepoName, name: &ContentHash) -> Result<WantedFile> {
         let requirements = self.requirements(repo, name)?;
         if requirements.is_empty() {
             return Err(Error::Unverifiable(name.clone()));
         }
-        self.disk.new_file(name.clone(), requirements)
+        Ok(WantedFile {
+            name: name.clone(),
+            requirements,
+        })
     }
 
     /// Verifies a completely written file, and makes it available.
     ///
     /// If other bytes are already stored under the name, which repositories
     /// can disagree about, both are kept.
-    pub fn commit_file(&self, writer: FileWriter) -> Result<()> {
-        let new = writer.finish()?;
+    pub fn commit_file(&self, wanted: &WantedFile, writer: FileWriter) -> Result<()> {
+        let WantedFile { name, requirements } = wanted;
+        let (temp, file) = writer.finish()?;
+        let content = check_file(requirements, &file, temp.path())?;
         crash_point("file synced");
 
-        let _claim = self.claims.claim([Subject::File(new.name.clone())]);
-        let mut others = self.db.files_named(&new.name)?;
-        if let Some(index) = others.iter().position(|other| other.file == new.file) {
+        let _claim = self.claims.claim([Subject::File(name.clone())]);
+        let mut others = self.db.files_named(name)?;
+        if let Some(index) = others.iter().position(|other| other.file == file) {
             let same = others.swap_remove(index);
-            if self.disk.open_file(&same.key, new.file.size)?.is_some() {
-                return match &new.content {
+            if self.disk.open_file(&same.key, file.size)?.is_some() {
+                return match &content {
                     Some(content) => self.db.set_content(same.id, content),
                     None => Ok(()),
                 };
@@ -119,13 +133,13 @@ impl Store {
 
         let is_taken = others.iter().any(|other| other.key.variant.is_none());
         let key = FileKey {
-            name: new.name,
-            variant: new.file.digests.sha256.clone().filter(|_| is_taken),
+            name: name.clone(),
+            variant: file.digests.sha256.clone().filter(|_| is_taken),
         };
-        self.disk.place_file(new.temp, &key)?;
+        self.disk.place_file(temp, &key)?;
         crash_point("file in place");
         self.db
-            .insert_file(&key, &new.file, new.content.as_ref())
+            .insert_file(&key, &file, content.as_ref())
             .inspect_err(|_| {
                 self.disk.remove_file(&key);
             })
@@ -214,21 +228,22 @@ impl Store {
     ///
     /// It must have the digest listed in the catalog. If there is none, the
     /// manifest itself must name the package.
-    pub fn put_manifest(&self, repo: &Repo, package: &Package, document: Document) -> Result<()> {
+    pub fn put_manifest(&self, repo: &Repo, package: &Package, writer: FileWriter) -> Result<()> {
         let fmri = &package.fmri;
         if fmri.publisher().is_none() || fmri.version().is_none() {
             return Err(Error::IncompleteFmri(fmri.to_string()));
         }
-        let (manifest, sha1) = check_manifest(package, document.content)?;
-        let temp = self.disk.write_manifest(&document)?;
+        let (temp, file) = writer.finish()?;
         crash_point("manifest synced");
 
         let name = &repo.name;
         let _claim = self.claims.claim([Subject::Repo(name.clone())]);
         self.db.check_repo(repo)?;
+        // Due to the claim, only one per repository is in memory at a time.
+        let manifest = check_manifest(package, &temp.read()?, &file.digests)?;
         // Replacing it with the same would make its files unknown meanwhile.
         if let Some(row) = self.db.manifest(name, fmri)?
-            && row.sha1 == sha1
+            && Some(&row.sha1) == file.digests.sha1.as_ref()
             && self.disk.open_manifest(name, fmri, row.size)?.is_some()
         {
             return Ok(());
@@ -239,7 +254,7 @@ impl Store {
         self.disk.place_manifest(temp, name, fmri)?;
         crash_point("manifest in place");
         self.db
-            .insert_package(repo, fmri, &manifest, &sha1, document.content.len())
+            .insert_package(repo, fmri, &manifest, &file)
             .inspect_err(|_| self.disk.remove_manifest(name, fmri))
     }
 
@@ -301,35 +316,105 @@ impl Store {
         Ok(file)
     }
 
-    /// Verifies a new catalog, and replaces the current one with it.
-    ///
-    /// `files` must include all parts listed in `catalog.attrs`. Update logs
-    /// can be left out, and are then not available to clients.
-    pub fn put_catalog<'a>(
-        &self,
-        repo: &Repo,
-        attrs: Document<'a>,
-        files: impl IntoIterator<Item = (CatalogFile, Document<'a>)>,
-    ) -> Result<()> {
-        let files: BTreeMap<_, _> = files.into_iter().collect();
-        let packages = check_catalog(&attrs, &files)?;
-        let mut documents: BTreeMap<_, _> = files
-            .iter()
-            .map(|(name, document)| (name.as_str(), document))
-            .collect();
-        documents.insert(ATTRS, &attrs);
-        let temp = self.disk.write_catalog(&documents)?;
+    /// Starts storing a new catalog with its `catalog.attrs`, which is verified.
+    /// Returns `None` if this is the current catalog.
+    pub fn new_catalog(&self, repo: &RepoName, attrs: FileWriter) -> Result<Option<NewCatalog>> {
+        let (temp, file) = attrs.finish()?;
+        let missing = check_attrs(&temp.read()?)?;
+        if let Some(current) = self.find_catalog_file(repo, ATTRS)?
+            && Measured::read(current).at(Path::new(ATTRS))? == file
+        {
+            return Ok(None);
+        }
+        let dir = self.disk.new_dir()?;
+        temp.move_into(&dir, ATTRS)?;
+        Ok(Some(NewCatalog {
+            dir,
+            missing,
+            sizes: [(ATTRS.to_owned(), file.size)].into(),
+            packages: Vec::new(),
+        }))
+    }
+
+    /// Replaces the current catalog with a new one, which must have all parts.
+    /// Update logs can be missing, and are then not available to clients.
+    pub fn put_catalog(&self, repo: &Repo, catalog: NewCatalog) -> Result<()> {
+        let is_part = |name: &&CatalogFile| name.as_str().starts_with("catalog.");
+        if let Some(part) = catalog.missing().find(is_part) {
+            return Err(Rejection::MissingPart(part.to_string()).into());
+        }
+        if !catalog.sizes.contains_key(BASE) {
+            return Err(Rejection::MissingPart(BASE.to_owned()).into());
+        }
 
         let name = &repo.name;
         let _claim = self.claims.claim([Subject::Repo(name.clone())]);
         self.db.check_repo(repo)?;
-        let number = self.disk.place_catalog(temp, name)?;
+        let number = self.disk.place_catalog(catalog.dir, name)?;
         crash_point("catalog in place");
         self.db
-            .replace_catalog(repo, number, &documents, &packages)
+            .replace_catalog(repo, number, &catalog.sizes, &catalog.packages)
             .inspect_err(|_| self.disk.remove_catalog(name, number))?;
         crash_point("catalog switched");
         self.disk.remove_other_catalogs(name, number);
+        Ok(())
+    }
+}
+
+/// What is known about a package file that is to be stored.
+#[derive(Debug)]
+pub struct WantedFile {
+    name: ContentHash,
+    requirements: Vec<Requirement>,
+}
+
+impl WantedFile {
+    /// The size that the file must have, if the manifests agree on one.
+    pub fn exact_size(&self) -> Option<u64> {
+        let (first, others) = self.requirements.split_first()?;
+        let size = first.file.size?;
+        others
+            .iter()
+            .all(|r| r.file.size == Some(size))
+            .then_some(size)
+    }
+
+    /// The largest size that any manifest allows, if all of them have one.
+    pub fn max_size(&self) -> Option<u64> {
+        let sizes: Option<Vec<u64>> = self.requirements.iter().map(|r| r.file.size).collect();
+        sizes?.into_iter().max()
+    }
+}
+
+/// A catalog being stored, from [`Store::new_catalog`]. It is deleted on drop
+/// unless it was passed to [`Store::put_catalog`].
+#[derive(Debug)]
+pub struct NewCatalog {
+    dir: Temp,
+    missing: BTreeMap<CatalogFile, ips_catalog::FileInfo>,
+    sizes: BTreeMap<String, u64>,
+    packages: Vec<Package>,
+}
+
+impl NewCatalog {
+    /// The files that `catalog.attrs` lists, without those already added.
+    pub fn missing(&self) -> impl Iterator<Item = &CatalogFile> {
+        self.missing.keys()
+    }
+
+    /// Verifies and adds a file.
+    pub fn add(&mut self, name: &CatalogFile, writer: FileWriter) -> Result<()> {
+        let info = self
+            .missing
+            .get(name)
+            .ok_or_else(|| Rejection::UnlistedFile(name.to_string()))?;
+        let (temp, file) = writer.finish()?;
+        if let Some(packages) = check_catalog_file(name, &temp.read()?, info)? {
+            self.packages = packages;
+        }
+        temp.move_into(&self.dir, name.as_str())?;
+        self.missing.remove(name);
+        self.sizes.insert(name.to_string(), file.size);
         Ok(())
     }
 }
