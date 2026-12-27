@@ -1,0 +1,21 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "ipsmirror"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MPL-2.0"
+publish = false
+
+[workspace.dependencies]
+ips-types = { path = "crates/ips-types" }
+ips-manifest = { path = "crates/ips-manifest" }
+ips-catalog = { path = "crates/ips-catalog" }
+ipsmirror-store = { path = "crates/ipsmirror-store" }
+ipsmirror-fetch = { path = "crates/ipsmirror-fetch" }
+ipsmirror-admin-api = { path = "crates/ipsmirror-admin-api" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
