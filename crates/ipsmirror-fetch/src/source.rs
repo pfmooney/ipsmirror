@@ -48,6 +48,8 @@ pub(crate) struct Permit {
 }
 
 pub(crate) struct Source {
+    /// For probes.
+    http: reqwest::Client,
     base: String,
     is_main: bool,
     slots: Arc<Semaphore>,
@@ -59,7 +61,11 @@ pub(crate) struct Source {
 }
 
 impl Source {
-    pub fn new(config: &SourceConfig, is_main: bool) -> Result<Self, Error> {
+    pub fn new(
+        config: &SourceConfig,
+        is_main: bool,
+        http: &reqwest::Client,
+    ) -> Result<Self, Error> {
         let url = Url::parse(&config.url)
             .ok()
             .filter(|url| {
@@ -69,6 +75,7 @@ impl Source {
             })
             .ok_or_else(|| Error::SourceUrl(config.url.clone()))?;
         Ok(Self {
+            http: http.clone(),
             base: url.as_str().trim_end_matches('/').to_owned(),
             is_main,
             slots: Arc::new(Semaphore::new(config.max_requests.get().into())),
@@ -172,10 +179,29 @@ impl Source {
         self: &Arc<Self>,
         started: Instant,
         error: &(dyn std::error::Error + 'static),
-        http: &reqwest::Client,
     ) {
         let answers = self.stats().answered.is_some_and(|at| at >= started);
-        if answers || !self.down.send_if_modified(|down| !replace(down, true)) {
+        if answers {
+            self.failed(started, error);
+        } else {
+            self.mark_down(started, error);
+        }
+    }
+
+    /// Records that the body stopped arriving for a request sent at `started`.
+    /// This can happen, but if the last request before it failed too, the source
+    /// is considered down, as it would keep delaying clients.
+    pub fn stalled(self: &Arc<Self>, started: Instant, error: &(dyn std::error::Error + 'static)) {
+        let failed_before = matches!(&self.stats().failure, Some(f) if f.at < started);
+        if failed_before {
+            self.mark_down(started, error);
+        } else {
+            self.failed(started, error);
+        }
+    }
+
+    fn mark_down(self: &Arc<Self>, started: Instant, error: &(dyn std::error::Error + 'static)) {
+        if !self.down.send_if_modified(|down| !replace(down, true)) {
             return self.failed(started, error);
         }
         // A source may answer probes, but no other requests. The backoff keeps
@@ -185,7 +211,7 @@ impl Source {
         tokio::spawn(probe(
             Arc::downgrade(self),
             self.down.subscribe(),
-            http.clone(),
+            self.http.clone(),
             backoff,
         ));
     }
@@ -506,6 +532,7 @@ mod tests {
 
     #[test]
     fn source_urls() {
+        let http = reqwest::Client::new();
         for (url, valid) in [
             ("https://host/repo/", true),
             ("ftp://host/repo", false),
@@ -518,20 +545,21 @@ mod tests {
                 url: url.into(),
                 max_requests: NonZeroU16::MIN,
             };
-            assert_eq!(Source::new(&config, true).is_ok(), valid, "{url}");
+            assert_eq!(Source::new(&config, true, &http).is_ok(), valid, "{url}");
         }
     }
 
     #[tokio::test]
     async fn probed_by_a_single_task() {
+        let http = reqwest::Client::new();
         let config = SourceConfig {
             url: "http://127.0.0.1:1".into(),
             max_requests: NonZeroU16::MIN,
         };
-        let source = Arc::new(Source::new(&config, true).unwrap());
+        let source = Arc::new(Source::new(&config, true, &http).unwrap());
         for _ in 0..3 {
             let error = std::io::Error::other("refused");
-            source.unreachable(Instant::now(), &error, &reqwest::Client::new());
+            source.unreachable(Instant::now(), &error);
             tokio::time::sleep(MS).await;
             assert!(source.is_down());
             assert_eq!(source.down.receiver_count(), 1);

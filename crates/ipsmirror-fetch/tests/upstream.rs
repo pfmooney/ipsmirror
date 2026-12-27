@@ -8,6 +8,7 @@ mod fake;
 
 use std::error::Error as _;
 use std::num::NonZeroU16;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 
 use ips_types::ContentHash;
@@ -403,6 +404,46 @@ async fn source_that_only_answers_probes() {
     assert!(!upstream.is_main_down());
 }
 
+/// Probes get an answer, so clients would find out again and again otherwise.
+#[tokio::test]
+async fn source_whose_bodies_always_stall() {
+    let server = FakeServer::start(|path| match path {
+        "/repo/versions/0/" => Reply::ok(""),
+        _ => Reply::ok("too late").slow(0, 11),
+    })
+    .await;
+    let files = || {
+        let is_file = |head: &String| head.starts_with("get /repo/file/");
+        server.requests().into_iter().filter(is_file).count()
+    };
+    let upstream = unlimited(&server, &[]);
+    let down = || usize::from(upstream.is_main_down());
+
+    // Backoff, and the total number of requests before it.
+    for (seconds, requests) in [(5, 2), (10, 3), (20, 4), (40, 5), (60, 6), (60, 7)] {
+        assert!(get(fetch(&upstream, file())).await.is_err());
+        assert!(get(fetch(&upstream, file())).await.is_err());
+        assert_eq!(files(), requests);
+        skip(seconds - 1).await;
+        settles_at(1, down).await;
+        skip(1).await;
+        settles_at(0, down).await;
+    }
+}
+
+#[tokio::test]
+async fn isolated_stall() {
+    let stalled = AtomicBool::new(false);
+    let server = FakeServer::start(move |_| match stalled.swap(true, Relaxed) {
+        false => Reply::ok("too late").slow(0, 11),
+        true => Reply::ok("good"),
+    })
+    .await;
+    let upstream = unlimited(&server, &[]);
+    assert_eq!(get(fetch(&upstream, file())).await.unwrap(), b"good");
+    assert!(!upstream.is_main_down());
+}
+
 /// One source has a lower latency, the other a higher throughput. It does not
 /// matter which of them is the main source.
 #[tokio::test]
@@ -485,6 +526,42 @@ async fn searches_do_not_affect_the_choice_for_files() {
         let search = Request::Search(format!("1/{query}"));
         assert_eq!(get(fetch(&upstream, search)).await.is_ok(), query == "slow");
         assert_eq!(get(fetch(&upstream, file())).await.unwrap(), b"main");
+    }
+}
+
+#[tokio::test]
+async fn search_does_not_count_as_measurement() {
+    let main = FakeServer::start(|_| Reply::ok("main")).await;
+    let mirror = FakeServer::start(|_| Reply::ok("mirror").slow(1, 0)).await;
+    let upstream = unlimited(&main, &[&mirror]);
+    let search = Request::Search("1/x".into());
+    get(fetch(&upstream, search)).await.unwrap();
+    for body in ["mirror", "main", "main"] {
+        let result = get(fetch(&upstream, file())).await;
+        assert_eq!(result.unwrap(), body.as_bytes());
+    }
+}
+
+#[tokio::test]
+async fn exact_sizes() {
+    let server = FakeServer::start(|path| match path.contains("bbbb") {
+        true => Reply::ok("1234567").without_length(),
+        false => Reply::ok("1234567"),
+    })
+    .await;
+    let upstream = unlimited(&server, &[]);
+    let request = |size| upstream.fetch(file(), Priority::Client, Size::Exactly(size));
+    assert_eq!(get(request(7)).await.unwrap(), b"1234567");
+    for size in [6, 10] {
+        assert!(request(size).next_response().await.is_err());
+    }
+
+    let unsized_file = Request::File("b".repeat(40).parse().unwrap());
+    for (size, valid) in [(6, false), (7, true), (10, false)] {
+        let size = Size::Exactly(size);
+        let mut request = upstream.fetch(unsized_file.clone(), Priority::Client, size);
+        let mut response = request.next_response().await.unwrap();
+        assert_eq!(read(&mut response).await.is_ok(), valid);
     }
 }
 

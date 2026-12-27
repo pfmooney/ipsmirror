@@ -38,8 +38,8 @@ pub enum Error {
         #[source]
         error: reqwest::Error,
     },
-    #[error("{url} is larger than the limit of {max_size} bytes")]
-    TooLarge { url: String, max_size: u64 },
+    #[error("{url} has the wrong size, expected {expected}")]
+    WrongSize { url: String, expected: Size },
     /// Every source is either down, or was tried already.
     #[error("no source is available for {0}: all are down, disabled or have failed")]
     NoSource(String),

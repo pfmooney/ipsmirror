@@ -36,7 +36,8 @@ pub struct Client {
 impl Client {
     /// Allows up to `max_requests` requests in parallel, over all sources. This
     /// should be more than any source allows, as one that is slow could otherwise
-    /// block all others.
+    /// block all others. Not included are the probes of sources that are down,
+    /// at most one small request for each.
     pub fn new(max_requests: NonZeroU16) -> Result<Self, Error> {
         // The number of idle connections needs no limit of its own: they are
         // only opened for requests, whose number is limited.
@@ -70,12 +71,12 @@ impl Upstream {
         mirrors: &[SourceConfig],
     ) -> Result<Self, Error> {
         Ok(Self {
-            client,
-            main: Arc::new(Source::new(main, true)?),
+            main: Arc::new(Source::new(main, true, &client.http)?),
             mirrors: mirrors
                 .iter()
-                .map(|mirror| Source::new(mirror, false).map(Arc::new))
+                .map(|mirror| Source::new(mirror, false, &client.http).map(Arc::new))
                 .collect::<Result<_, _>>()?,
+            client,
         })
     }
 
@@ -172,8 +173,15 @@ impl Fetch {
             return self.last_resort.take_if(|source| !source.is_down());
         };
         let source = self.untried.remove(index);
-        source.picked();
+        if !self.is_search() {
+            source.picked();
+        }
         Some(source)
+    }
+
+    /// Searches can take long, and tell nothing about how files are served.
+    fn is_search(&self) -> bool {
+        matches!(self.request, Request::Search(_))
     }
 
     async fn request(
@@ -182,8 +190,7 @@ impl Fetch {
         url: Url,
         since: Option<SystemTime>,
     ) -> Result<Response, Error> {
-        let http = &self.client.http;
-        let mut request = http.get(url.clone());
+        let mut request = self.client.http.get(url.clone());
         if let Some(since) = since {
             request = request.header(IF_MODIFIED_SINCE, httpdate::fmt_http_date(since));
         }
@@ -191,22 +198,20 @@ impl Fetch {
             sleep(RETRY_DELAY).await;
         }
 
-        // Searches can take long, and tell nothing about how files are served.
-        let is_search = matches!(self.request, Request::Search(_));
-        let measured = (!is_search).then(|| source.clone());
+        let measured = (!self.is_search()).then(|| source.clone());
 
         let permit = source.acquire(&self.client.slots, self.priority).await;
         let started = Instant::now();
         let http = match request.send().await {
             Ok(response) => response,
             Err(error) => {
-                let is_unreachable = error.is_connect() || error.is_timeout() && !is_search;
+                let is_unreachable = error.is_connect() || error.is_timeout() && !self.is_search();
                 let error = Error::Http {
                     url: url.to_string(),
                     error: error.without_url(),
                 };
                 if is_unreachable {
-                    source.unreachable(started, &error, http);
+                    source.unreachable(started, &error);
                 } else if let Some(source) = measured {
                     source.failed(started, &error);
                 }
@@ -226,7 +231,7 @@ impl Fetch {
             http,
             measured,
             permit: Some(permit),
-            max_size: self.size.limit(),
+            size: self.size,
             started,
             latency: started.elapsed(),
             received: 0,
@@ -238,17 +243,19 @@ impl Fetch {
     fn check(&self, response: &reqwest::Response, conditional: bool) -> Result<(), Error> {
         let url = || response.url().to_string();
         let status = response.status();
-        if !(status.is_success() || conditional && status == StatusCode::NOT_MODIFIED) {
+        if conditional && status == StatusCode::NOT_MODIFIED {
+            return Ok(());
+        }
+        if !status.is_success() {
             return Err(Error::Status { url: url(), status });
         }
-        let max_size = self.size.limit();
-        if response.content_length() > Some(max_size) {
-            return Err(Error::TooLarge {
+        match response.content_length() {
+            Some(size) if !self.size.allows(size) => Err(Error::WrongSize {
                 url: url(),
-                max_size,
-            });
+                expected: self.size,
+            }),
+            _ => Ok(()),
         }
-        Ok(())
     }
 }
 
@@ -264,7 +271,7 @@ pub struct Response {
     /// `None` after the end of the body or an error.
     permit: Option<Permit>,
     content_length: Option<u64>,
-    max_size: u64,
+    size: Size,
     started: Instant,
     latency: Duration,
     received: u64,
@@ -302,28 +309,36 @@ impl Response {
                 if let Some(source) = &self.measured {
                     source.progressed(self.latency, self.received, self.transfer);
                 }
-                if self.received <= self.max_size {
+                if self.received <= self.size.limit() {
                     return Ok(Some(chunk));
                 }
-                Error::TooLarge {
-                    url: self.url.clone(),
-                    max_size: self.max_size,
-                }
+                self.wrong_size()
             }
-            Ok(None) => {
+            Ok(None) if self.size.allows(self.received) => {
                 self.permit = None;
                 return Ok(None);
             }
+            Ok(None) => self.wrong_size(),
             Err(error) => Error::Http {
                 url: self.url.clone(),
                 error: error.without_url(),
             },
         };
         self.permit = None;
-        if let Some(source) = &self.measured {
-            source.failed(self.started, &error);
+        let stalled = matches!(&error, Error::Http { error, .. } if error.is_timeout());
+        match &self.measured {
+            Some(source) if stalled => source.stalled(self.started, &error),
+            Some(source) => source.failed(self.started, &error),
+            None => {}
         }
         Err(error)
+    }
+
+    fn wrong_size(&self) -> Error {
+        Error::WrongSize {
+            url: self.url.clone(),
+            expected: self.size,
+        }
     }
 
     /// Records whether the source sent complete and correct data. Without this,

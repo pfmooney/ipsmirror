@@ -43,8 +43,8 @@ pub enum Priority {
 /// How large the response body may be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Size {
-    /// The actual size, as given by a manifest. Also used to find the source
-    /// that is fastest for this size.
+    /// The actual size, as given by a manifest. Anything else is an error. Also
+    /// used to find the source that is fastest for this size.
     Exactly(u64),
     /// Not known, but anything larger is an error.
     AtMost(u64),
@@ -54,5 +54,21 @@ impl Size {
     pub(crate) fn limit(self) -> u64 {
         let (Self::Exactly(size) | Self::AtMost(size)) = self;
         size
+    }
+
+    pub(crate) fn allows(self, size: u64) -> bool {
+        match self {
+            Self::Exactly(expected) => size == expected,
+            Self::AtMost(limit) => size <= limit,
+        }
+    }
+}
+
+impl fmt::Display for Size {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Exactly(size) => write!(f, "{size} bytes"),
+            Self::AtMost(size) => write!(f, "at most {size} bytes"),
+        }
     }
 }
