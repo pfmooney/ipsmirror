@@ -132,10 +132,20 @@ Operations are plain typed request/response functions, exposed as JSON over HTTP
 on a Unix socket and driven by subcommands of the `ipsmirror` binary.
 Authenticated REST could be added later with another listener and an auth layer.
 
+The socket is in the state directory, below a directory that only the user running
+the server can enter. The subcommands find it through the configuration file of the
+server. One left by an earlier run is replaced, which is safe as the database is
+already locked at that point.
+
 Repos, with the URLs of their main source and mirrors, are kept in the database
 and managed with admin commands (add, change, remove, list), which take effect
-without a restart. The configuration file only has settings of the server itself,
-such as its listen address, state directory, limits and timeouts.
+without a restart. The catalog of a new repo, or from a new main source, is
+fetched in the background at once. The configuration file only has settings of
+the server itself, such as its listen address, state directory, limits and
+timeouts.
+
+Where the name of a repo equals that of another repo plus one of its publishers,
+the URLs belong to the repo with the longer name.
 
 Pruning is manual, and removes package files to free up space. They are selected
 by package name, age (last access, download, or publish date), size or repo, with
@@ -161,7 +171,6 @@ Manifests are not pruned, as those in the catalog would be fetched again.
 - `ips-types`, `ips-manifest`, `ips-catalog`: IPS formats; parsing only, no I/O
 - `ipsmirror-store`: disk and SQLite state
 - `ipsmirror-fetch`: upstream fetch engine
-- `ipsmirror-admin-api`: shared admin types
 - `ipsmirror`: the server and admin commands
 
 `ips-*` crates are generally useful; `ipsmirror-*` ones belong to this server.

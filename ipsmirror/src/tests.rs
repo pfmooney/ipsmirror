@@ -5,6 +5,7 @@
 //! Tests with a real server, whose store has a part of a real repository. Those
 //! in this file are about local state, and run with the `offline` setting.
 
+mod admin;
 mod mirroring;
 
 use std::fs;

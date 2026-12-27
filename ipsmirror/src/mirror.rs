@@ -125,15 +125,31 @@ impl Mirror {
         live
     }
 
+    /// Brings the live state of one repository in line with the database, and
+    /// starts a check for a new catalog, unless this is `offline`. This blocks.
+    pub fn start_refresh(&self, name: &RepoName) -> Result<(), StoreError> {
+        let live = self.live(name)?;
+        if !live.is_main_down() {
+            live.check_catalog(true);
+        }
+        Ok(())
+    }
+
     /// Checks for a new catalog regardless of the cooldown, and waits for the
     /// result. Joins a check that is already in progress.
-    #[cfg_attr(not(test), expect(dead_code, reason = "for admin commands"))]
     pub async fn refresh(self: &Arc<Self>, name: &RepoName) -> anyhow::Result<()> {
         let live = blocking({
             let (mirror, name) = (self.clone(), name.clone());
             move || mirror.live(&name)
         });
-        let mut check = live.await?.check_catalog(true);
+        let live = live.await?;
+        ensure!(!self.config.offline, "the `offline` setting is on");
+        ensure!(
+            !live.is_main_down(),
+            "main source {} is down, and is used again once it responds",
+            live.repo.sources.main
+        );
+        let mut check = live.check_catalog(true);
         // Waiting only fails if the task has panicked.
         let outcome = check.outcome.wait_for(Option::is_some).await?.clone();
         outcome.transpose().map_err(anyhow::Error::msg)?;

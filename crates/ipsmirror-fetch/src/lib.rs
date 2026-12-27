@@ -18,7 +18,7 @@ use reqwest::StatusCode;
 
 pub use fetch::{Client, Fetch, Response, Upstream};
 pub use request::{Priority, Request, Size};
-pub use source::SourceConfig;
+pub use source::{SourceConfig, parse_source_url};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

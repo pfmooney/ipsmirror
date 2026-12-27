@@ -7,7 +7,7 @@
 
 #[expect(dead_code, reason = "not everything is needed here")]
 #[path = "../../../crates/ipsmirror-fetch/tests/fake/mod.rs"]
-mod fake;
+pub mod fake;
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
@@ -20,7 +20,7 @@ use tokio::time::{sleep, timeout};
 use self::fake::{FakeServer, Reply, skip};
 use super::*;
 
-const ATTRS: &str = "catalog/1/catalog.attrs";
+pub const ATTRS: &str = "catalog/1/catalog.attrs";
 const SMALL: &[u8] = b"a small file";
 const MEDIUM: &[u8] = &[b'x'; 100_000];
 
@@ -40,14 +40,14 @@ fn manifest_path(name: &str) -> String {
 
 /// What a source has: a package for each name, all with the same files.
 #[derive(Clone)]
-struct Site {
+pub struct Site {
     names: Vec<String>,
     files: Vec<Vec<u8>>,
     has_file_sizes: bool,
 }
 
 impl Site {
-    fn new(names: &[&str], files: &[&[u8]]) -> Self {
+    pub fn new(names: &[&str], files: &[&[u8]]) -> Self {
         Self {
             names: names.iter().map(ToString::to_string).collect(),
             files: files.iter().map(|file| file.to_vec()).collect(),
@@ -96,7 +96,7 @@ impl Site {
         Reply::ok(content).header("Last-Modified", MODIFIED)
     }
 
-    async fn start(&self) -> FakeServer {
+    pub async fn start(&self) -> FakeServer {
         let site = self.clone();
         FakeServer::start(move |path| site.reply(path)).await
     }
@@ -147,13 +147,13 @@ async fn start(
 
 /// A source that refuses connections. Its port is not used by anything else, as
 /// long as this exists.
-struct Unreachable {
-    url: String,
+pub struct Unreachable {
+    pub url: String,
     _socket: TcpSocket,
 }
 
 impl Unreachable {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let socket = TcpSocket::new_v4().unwrap();
         socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
         Self {
@@ -276,7 +276,7 @@ impl TestServer {
 }
 
 /// The paths requested from a source so far, without those of probes.
-fn requests(source: &FakeServer) -> Vec<String> {
+pub fn requests(source: &FakeServer) -> Vec<String> {
     let paths = source.requests().into_iter().map(|head| {
         let path = head.split(' ').nth(1).unwrap();
         path.strip_prefix("/repo/").unwrap().to_owned()
@@ -284,7 +284,7 @@ fn requests(source: &FakeServer) -> Vec<String> {
     paths.filter(|path| path != "versions/0/").collect()
 }
 
-async fn until(condition: impl Fn() -> bool) {
+pub async fn until(condition: impl Fn() -> bool) {
     let reached = async {
         while !condition() {
             sleep(Duration::from_millis(1)).await;

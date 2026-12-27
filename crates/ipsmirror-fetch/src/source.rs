@@ -41,6 +41,20 @@ pub struct SourceConfig {
     pub max_requests: NonZeroU16,
 }
 
+/// Checks the base URL of a source, and returns it in its normal form, without
+/// a slash at the end.
+pub fn parse_source_url(url: &str) -> Result<String, Error> {
+    Url::parse(url)
+        .ok()
+        .filter(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && (url.username(), url.password()) == ("", None)
+                && (url.query(), url.fragment()) == (None, None)
+        })
+        .map(|url| url.as_str().trim_end_matches('/').to_owned())
+        .ok_or_else(|| Error::SourceUrl(url.to_owned()))
+}
+
 /// Allows one request. Counted until dropped.
 pub(crate) struct Permit {
     _source: OwnedSemaphorePermit,
@@ -66,17 +80,9 @@ impl Source {
         is_main: bool,
         http: &reqwest::Client,
     ) -> Result<Self, Error> {
-        let url = Url::parse(&config.url)
-            .ok()
-            .filter(|url| {
-                matches!(url.scheme(), "http" | "https")
-                    && (url.username(), url.password()) == ("", None)
-                    && (url.query(), url.fragment()) == (None, None)
-            })
-            .ok_or_else(|| Error::SourceUrl(config.url.clone()))?;
         Ok(Self {
             http: http.clone(),
-            base: url.as_str().trim_end_matches('/').to_owned(),
+            base: parse_source_url(&config.url)?,
             is_main,
             slots: Arc::new(Semaphore::new(config.max_requests.get().into())),
             background: Semaphore::new(1),

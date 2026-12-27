@@ -15,14 +15,16 @@ ips-manifest = { path = "crates/ips-manifest" }
 ips-catalog = { path = "crates/ips-catalog" }
 ipsmirror-store = { path = "crates/ipsmirror-store" }
 ipsmirror-fetch = { path = "crates/ipsmirror-fetch" }
-ipsmirror-admin-api = { path = "crates/ipsmirror-admin-api" }
 
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "tracing"] }
 bytes = "1"
+clap = { version = "4.6", default-features = false, features = ["derive", "error-context", "help", "std", "usage"] }
 flate2 = "1.1"
 futures-util = { version = "0.3", default-features = false }
 httpdate = "1"
+hyper = { version = "1", default-features = false }
+hyper-util = { version = "0.1", default-features = false }
 percent-encoding = "2.3"
 reqwest = { version = "0.13", default-features = false }
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
