@@ -21,8 +21,8 @@ use ips_types::ContentHash;
 use ipsmirror_fetch::{
     Client, Error as FetchError, Fetch, Priority, Request, Response, Size, SourceConfig, Upstream,
 };
-use ipsmirror_store::{Budget, Error as StoreError, FileWriter, Repo, RepoName, Store};
-use tokio::sync::watch;
+use ipsmirror_store::{Budget, Error as StoreError, FileWriter, Rejection, Repo, RepoName, Store};
+use tokio::sync::{Semaphore, watch};
 use tokio::task::spawn_blocking;
 use tokio::time::{Instant, timeout_at};
 
@@ -45,6 +45,8 @@ pub struct Mirror {
     config: Arc<Config>,
     /// `None` with the `offline` setting.
     client: Option<Client>,
+    /// Has a permit for each search that clients may still start.
+    pub(crate) searches: Arc<Semaphore>,
     /// Created on first use, and replaced when the sources have changed. The
     /// database decides which repositories exist.
     live: Mutex<HashMap<RepoName, Arc<LiveRepo>>>,
@@ -57,6 +59,7 @@ impl Mirror {
         let mirror = Self {
             store,
             client: client.transpose()?,
+            searches: Arc::new(Semaphore::new(config.max_searches.get().into())),
             config: Arc::new(config),
             live: Mutex::default(),
         };
@@ -376,8 +379,8 @@ impl LiveRepo {
 
     /// Returns the check that is in progress, or a new one. Unless forced, the
     /// last one also counts until the cooldown is over, and the new one only
-    /// asks for changes. There is no cooldown after a failure without a stored
-    /// catalog.
+    /// asks for changes. Without a stored catalog, there is no cooldown after a
+    /// failure, except for one that only an admin can resolve.
     fn check_catalog(self: &Arc<Self>, force: bool) -> Check {
         let mut last_check = lock(&self.last_check);
         let mut since = None;
@@ -404,11 +407,17 @@ impl LiveRepo {
         let repo = self.clone();
         tokio::spawn(async move {
             let outcome = repo.update_catalog(since).await;
+            let needs_admin = outcome.as_ref().is_err_and(|error| {
+                matches!(
+                    error.downcast_ref(),
+                    Some(StoreError::Rejected(Rejection::SeveralPublishers(..)))
+                )
+            });
             let outcome = outcome.map_err(|error| format!("{error:#}"));
             repo.record_check(outcome.clone()).await;
             if outcome.is_ok() {
                 repo.catalog_checked.send_replace(());
-            } else if let Ok(false) = repo.blocking(Self::has_catalog).await {
+            } else if !needs_admin && let Ok(false) = repo.blocking(Self::has_catalog).await {
                 // There is nothing to serve during a cooldown.
                 *lock(&repo.last_check) = None;
             }

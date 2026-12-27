@@ -32,15 +32,17 @@ metadata operations reach it instead of the upstream repository.
 
 ## Metadata
 
-- **Catalog refresh** happens on demand. A request for `catalog.attrs` triggers
-  an upstream check if the configured cooldown has expired. The request waits
-  for the result up to a timeout, then falls back to the last good catalog.
-  Simultaneous requests share one check. An admin operation can force one, which
-  gets the catalog even if the source would say that it has not changed. A catalog
-  that turns out to be damaged is fetched again at once, in spite of the cooldown.
-  The cooldown also starts when a check fails, unless no catalog is stored yet,
-  as there would be nothing to serve meanwhile. With a timeout of 0, the last good
-  catalog is always served at once, and the check runs in the background.
+- **Catalog refresh** happens on demand. A request for `catalog.attrs` triggers an
+  upstream check if the configured cooldown has expired. The request waits for the
+  result up to a timeout, then falls back to the last good catalog. Simultaneous
+  requests share one check. An admin operation can force one: it joins a check
+  that is already in progress, and otherwise always gets the catalog, even if the
+  source would say that it has not changed. A catalog that turns out to be damaged
+  is fetched again at once, in spite of the cooldown. The cooldown also starts
+  when a check fails, unless no catalog is stored yet, as there would be nothing
+  to serve meanwhile. It does start if the catalog has several publishers, as only
+  an admin can resolve that. With a timeout of 0, the last good catalog is always
+  served at once, and the check runs in the background.
 - **Catalog commit**: download to temporary files, verify every part, then switch
   to the new snapshot in one step. Until then, the previous one stays. Nothing
   that `catalog.attrs` lists is requested before its own signature was verified.
@@ -58,8 +60,9 @@ metadata operations reach it instead of the upstream repository.
   with bounded concurrency. One requested by a client jumps the queue. The next
   successful catalog check resumes with those that are still missing, even if the
   catalog is the same. A client and the background task may fetch the same manifest
-  at the same time, and it is enough if one of them succeeds. They are stored on disk and parsed into SQLite. One that
-  arrives after the catalog has changed, and lists another digest, is dropped.
+  at the same time, and it is enough if one of them succeeds. They are stored on
+  disk and parsed into SQLite. One that arrives after the catalog has changed, and
+  lists another digest, is dropped.
 
 ## File store
 
@@ -83,6 +86,9 @@ metadata operations reach it instead of the upstream repository.
   to temp under a size limit, fsync, verify, rename. A temporary file is deleted
   if anything goes wrong or the download is cancelled, and leftovers of a crash at
   startup. Only search results, which are not stored, are collected in memory.
+  The number of simultaneous searches is limited for the server as a whole, and
+  any more get a 503 at once. A client counts until it has taken its whole result,
+  so one that stalls can hold a place for long. That is left for later.
 - Files are named by the hash of their *uncompressed* content, but clients
   verify the hash of the *compressed* bytes. Two repos could thus need different
   bytes under one name. This is detected, and a separate variant is kept, as

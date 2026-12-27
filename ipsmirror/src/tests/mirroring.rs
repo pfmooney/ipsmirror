@@ -647,28 +647,27 @@ async fn damaged_catalog() {
     assert_eq!(server.try_get(ATTRS).await.status, 200);
     until(|| server.missing_manifests().is_empty()).await;
 
-    fs::remove_dir_all(state.path().join("repos/omnios%2F151060%2Fcore/catalog")).unwrap();
-    // All of these find the old check before any can replace it.
+    let base = "catalog/1/catalog.base.C";
     let live = server.mirror.live(&REPO.parse().unwrap()).unwrap();
-    let mut refreshes = JoinSet::new();
-    for _ in 0..10 {
-        let live = live.clone();
-        refreshes.spawn(async move { live.refresh_if_due().await });
-    }
-    let mut clients = Vec::new();
-    for path in [ATTRS, "catalog/1/catalog.base.C"] {
-        clients.push(server.spawn_get(path).await);
-    }
-    until(|| requests(&main).len() == 4).await;
-    settle().await;
-    main.reply(2);
-    for client in clients {
+    for (path, others) in [(ATTRS, 0), (base, 0), (ATTRS, 10), (base, 10)] {
+        let before = requests(&main).len();
+        fs::remove_dir_all(state.path().join("repos/omnios%2F151060%2Fcore/catalog")).unwrap();
+        // All of these find the old check before any can replace it.
+        let mut refreshes = JoinSet::new();
+        for _ in 0..others {
+            let live = live.clone();
+            refreshes.spawn(async move { live.refresh_if_due().await });
+        }
+        let client = server.spawn_get(path).await;
+        until(|| requests(&main).len() == before + 1).await;
+        settle().await;
+        main.reply(2);
         assert_eq!(promptly(client).await.unwrap().status, 200);
+        for result in promptly(refreshes.join_all()).await {
+            result.unwrap();
+        }
+        assert_eq!(requests(&main).len(), before + 2);
     }
-    for result in promptly(refreshes.join_all()).await {
-        result.unwrap();
-    }
-    assert_eq!(requests(&main).len(), 5);
     let requests = main.requests();
     assert!(!requests.iter().any(|head| head.contains("if-modified")));
 }
@@ -703,9 +702,16 @@ async fn one_publisher_per_repo() {
     })
     .await;
     let (_state, server) = start("", None, &main.url, &[]).await;
-    assert_eq!(server.try_get(ATTRS).await.status, 503);
+    // Asking again would not help, unless an admin does it.
+    for _ in 0..3 {
+        assert_eq!(server.try_get(ATTRS).await.status, 503);
+    }
+    assert_eq!(requests(&main).len(), 2);
     let error = server.last_error().unwrap();
     assert!(error.contains("http://host/repo/one"), "{error}");
+    let refreshed = server.mirror.refresh(&REPO.parse().unwrap()).await;
+    assert_eq!(refreshed.unwrap_err().to_string(), error);
+    assert_eq!(requests(&main).len(), 4);
 
     let path = manifest_path("a");
     for (publisher, other) in [("one", "two"), ("two", "one")] {
@@ -1361,4 +1367,37 @@ async fn searches() {
     let down = Unreachable::new();
     let (_state, server) = start("", None, &down.url, &[]).await;
     assert_eq!(server.try_get("search/1/x").await.status, 503);
+}
+
+#[tokio::test]
+async fn too_many_searches() {
+    // More than fits into socket buffers.
+    let results = vec![b'x'; 12 << 20];
+    let expected = Outcome::complete(&results);
+    let main = FakeServer::start(move |path| match path {
+        "/repo/search/1/x" => Reply::ok(results.clone()),
+        _ => Reply::status(500),
+    })
+    .await;
+    let (_state, server) = start("max_searches = 1", None, &main.url, &[]).await;
+    let other = "other".parse().unwrap();
+    let sources = sources(&main.url, &[]);
+    server.store().db().add_repo(&other, &sources).unwrap();
+
+    let mut slow = server.open("search/1/x").await;
+    slow.read_u8().await.unwrap();
+    settle().await;
+    assert_eq!(server.try_get("search/1/x").await.status, 503);
+    assert_eq!(server.status("/repo/other/search/1/x").await, 503);
+    assert_eq!(requests(&main).len(), 1);
+
+    drop(slow);
+    let retry = async {
+        while server.try_get("search/1/x").await != expected {
+            settle().await;
+        }
+    };
+    promptly(retry).await;
+    assert_eq!(server.try_get("search/1/broken").await.status, 503);
+    assert!(server.try_get("search/1/x").await == expected);
 }

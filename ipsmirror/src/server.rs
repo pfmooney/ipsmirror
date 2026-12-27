@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use axum::Router;
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::header::{
     CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, IF_MODIFIED_SINCE, LAST_MODIFIED,
@@ -27,7 +27,7 @@ use ipsmirror_store::Error;
 use serde_json::{Map, json};
 use socket2::{SockRef, TcpKeepalive};
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{OwnedSemaphorePermit, oneshot};
 use tokio_util::io::ReaderStream;
 
 use crate::download::Attempt;
@@ -141,7 +141,7 @@ async fn respond(
         Answer::Ready(response) => return Ok(response),
         Answer::NotFound => StatusCode::NOT_FOUND,
         Answer::AfterRefresh(_) => StatusCode::SERVICE_UNAVAILABLE,
-        Answer::Search(repo, query) => return Ok(search(&repo, query).await),
+        Answer::Search(repo, query) => return Ok(search(mirror, &repo, query).await),
         Answer::Fetch(repo, item) => {
             let mut progress = repo.fetch(item);
             let progress = progress.wait_for(|progress| match progress {
@@ -263,11 +263,32 @@ fn incoming(attempt: Attempt) -> Response {
     (headers, size, Body::from_stream(attempt.content())).into_response()
 }
 
-async fn search(repo: &LiveRepo, query: String) -> Response {
+/// Search results, which count as a search until they are sent.
+struct Results {
+    content: Vec<u8>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for Results {
+    fn as_ref(&self) -> &[u8] {
+        &self.content
+    }
+}
+
+async fn search(mirror: &Mirror, repo: &LiveRepo, query: String) -> Response {
+    let Ok(permit) = mirror.searches.clone().try_acquire_owned() else {
+        tracing::warn!("too many searches");
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     match repo.search(query).await {
         Ok(results) => {
             let content_type = results.content_type.map(|value| [(CONTENT_TYPE, value)]);
-            (results.status, content_type, results.content).into_response()
+            // Unlike a body, which is dropped before its last piece was sent.
+            let content = Bytes::from_owner(Results {
+                content: results.content,
+                _permit: permit,
+            });
+            (results.status, content_type, content).into_response()
         }
         // Clients distinguish these.
         Err(FetchError::Status { status, .. }) if status.is_client_error() => {
