@@ -126,10 +126,23 @@ fn put_package(store: &Store, repo: &RepoName, fmri: &str, payloads: &[Payload])
         .unwrap();
 }
 
+fn sources(main: &str, mirrors: &[&str]) -> Sources {
+    Sources {
+        main: main.to_owned(),
+        mirrors: mirrors.iter().map(ToString::to_string).collect(),
+    }
+}
+
+fn add_empty_repo(store: &Store, name: &str) -> RepoName {
+    let repo = repo(name);
+    let sources = sources("http://main", &["http://mirror"]);
+    store.db().add_repo(&repo, &sources).unwrap();
+    repo
+}
+
 /// Adds a repository with one package, which uses the files.
 fn add_repo(store: &Store, name: &str, payloads: &[Payload]) -> RepoName {
-    let repo = repo(name);
-    store.db().add_repo(&repo).unwrap();
+    let repo = add_empty_repo(store, name);
     put_package(store, &repo, "pkg://pub/x@1,5.11", payloads);
     repo
 }

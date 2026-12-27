@@ -13,9 +13,7 @@ const B1: &str = "pkg://pub/dir/b@1,5.11:20260301T000000Z";
 
 fn open_with_repo() -> (TempDir, Store, RepoName) {
     let (dir, store) = open();
-    let repo = repo("os/core");
-    store.db().add_repo(&repo).unwrap();
-    store.db().add_repo(&repo).unwrap();
+    let repo = add_empty_repo(&store, "os/core");
     (dir, store, repo)
 }
 
@@ -24,10 +22,45 @@ fn modified(file: &File) -> Option<SystemTime> {
 }
 
 #[test]
+fn repo_sources() {
+    let (dir, store, repo) = open_with_repo();
+    let other = super::repo("other");
+    let old = store.db().repos().unwrap().remove(&repo).unwrap();
+    assert_eq!(old, sources("http://main", &["http://mirror"]));
+    let new = sources("http://new", &["http://b", "http://a"]);
+    let error = store.db().add_repo(&repo, &new).unwrap_err();
+    assert!(matches!(error, Error::RepoExists(name) if name == repo));
+    let error = store.db().set_sources(&other, &new).unwrap_err();
+    assert!(matches!(error, Error::UnknownRepo(_)));
+    assert_eq!(store.db().repos().unwrap()[&repo], old);
+
+    let catalog = Catalog::new(&[package(A1, b"")]);
+    catalog.put(&store, &repo).unwrap();
+    put_package(&store, &repo, A1, &[]);
+    store.db().set_sources(&repo, &new).unwrap();
+    let alone = sources("http://main", &[]);
+    store.db().add_repo(&other, &alone).unwrap();
+    drop(store);
+    let store = Store::open(dir.path(), true).unwrap();
+    let repos = store.db().repos().unwrap();
+    assert_eq!(repos, [(repo.clone(), new), (other.clone(), alone)].into());
+    assert_eq!(attrs(&store, &repo).unwrap(), catalog.attrs);
+    assert_eq!(store.db().status().unwrap().repos[0].manifests, 1);
+
+    store.remove_repo(&other).unwrap();
+    store.remove_repo(&repo).unwrap();
+    assert!(store.db().repos().unwrap().is_empty());
+    // The old mirrors do not come back.
+    add_empty_repo(&store, "os/core");
+    assert_eq!(store.db().repos().unwrap()[&repo], old);
+}
+
+#[test]
 fn catalog_switch() {
     let (dir, store, repo) = open_with_repo();
     let find = |name| store.find_catalog_file(&repo, name).unwrap();
     assert!(find("catalog.attrs").is_none());
+    assert!(store.db().publishers(&repo).unwrap().is_empty());
     let old = Catalog::new(&[package(A1, b"")]);
     let new = Catalog::new(&[package(A2, b""), package(B1, b"")]);
     old.put(&store, &repo).unwrap();
@@ -42,6 +75,7 @@ fn catalog_switch() {
 
     assert_eq!(attrs(&store, &repo).unwrap(), new.attrs);
     assert_eq!(store.db().missing_manifests(&repo).unwrap().len(), 2);
+    assert_eq!(store.db().publishers(&repo).unwrap(), ["pub"]);
     drop(store);
     let store = Store::open(dir.path(), true).unwrap();
     assert_eq!(attrs(&store, &repo).unwrap(), new.attrs);
@@ -221,8 +255,7 @@ fn long_package_name() {
 #[test]
 fn payloads_of_a_repo() {
     let (_dir, store, repo) = open_with_repo();
-    let other = super::repo("other");
-    store.db().add_repo(&other).unwrap();
+    let other = add_empty_repo(&store, "other");
     let (old, new) = (payload(b"x", b"old"), payload(b"x", b"new"));
     put_package(&store, &repo, A2, std::slice::from_ref(&new));
     put_package(
@@ -265,7 +298,6 @@ fn invalid_payloads_are_left_out() {
 fn set_up_shared_files(store: &Store, repo: &RepoName, other: &RepoName) -> [Payload; 6] {
     let contents: [&[u8]; 6] = [b"1", b"22", b"333", b"4444", b"55555", b"666666"];
     let payloads = contents.map(|content| payload(content, content));
-    store.db().add_repo(other).unwrap();
     // All files are needed by a manifest when they are stored.
     let temporary = add_repo(store, "temporary", &payloads);
     for (payload, content) in payloads.iter().zip(contents) {
@@ -294,7 +326,7 @@ fn select(store: &Store, filter: FileFilter) -> Vec<u64> {
 #[test]
 fn filters() {
     let (dir, store, repo) = open_with_repo();
-    let other = super::repo("other");
+    let other = add_empty_repo(&store, "other");
     let payloads = set_up_shared_files(&store, &repo, &other);
     let any = FileFilter::default;
     let package = |pattern: &str| Some(pattern.to_owned());
@@ -401,7 +433,7 @@ fn filters() {
 #[test]
 fn removal() {
     let (_dir, store, repo) = open_with_repo();
-    let other = super::repo("other");
+    let other = add_empty_repo(&store, "other");
     set_up_shared_files(&store, &repo, &other);
     let catalog = Catalog::new(&[package(A1, b"")]);
     catalog.put(&store, &repo).unwrap();
@@ -436,7 +468,7 @@ fn removal() {
     assert_eq!(select(&store, FileFilter::default()), [3, 6]);
     assert_eq!(store.disk().files().count(), 2);
 
-    store.db().add_repo(&repo).unwrap();
+    add_empty_repo(&store, "os/core");
     catalog.put(&store, &repo).unwrap();
     check_invariants(&store);
 }

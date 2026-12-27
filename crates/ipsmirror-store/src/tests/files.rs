@@ -73,8 +73,11 @@ fn rejects_corrupt_data() {
     let data = gzip(CONTENT, 6);
     let mut corrupt = data.clone();
     corrupt[20] ^= 1;
-    for payload in [payload(CONTENT, &data), plain_payload(CONTENT)] {
-        let repo = add_repo(&store, "r", std::slice::from_ref(&payload));
+    for (name, payload) in [
+        ("full", payload(CONTENT, &data)),
+        ("plain", plain_payload(CONTENT)),
+    ] {
+        let repo = add_repo(&store, name, std::slice::from_ref(&payload));
         for bad in [&corrupt, &data[..data.len() - 1], b"", &gzip(b"other", 6)] {
             assert!(is_mismatch(put_file(&store, &repo, &payload, bad)));
         }
@@ -146,7 +149,7 @@ fn sha2_checks_are_optional() {
         for digests in [&mut payload.compressed, &mut payload.uncompressed] {
             digests.retain(|digest| digest.algorithm() != HashAlgorithm::Sha1);
         }
-        let repo = add_repo(&store, "r", std::slice::from_ref(&payload));
+        let repo = add_repo(&store, "without_sha1", std::slice::from_ref(&payload));
         assert!(is_mismatch(put_file(&store, &repo, &payload, &data)));
     }
 }
@@ -166,7 +169,7 @@ fn long_names() {
     assert!(matches!(error, Error::Unverifiable(name) if name == payload.name));
 
     payload.uncompressed.push(sha256);
-    add_repo(&store, "r", std::slice::from_ref(&payload));
+    let repo = add_repo(&store, "usable", std::slice::from_ref(&payload));
     put_file(&store, &repo, &payload, &data).unwrap();
     assert_eq!(find_file(&store, &repo, &payload).unwrap(), data);
     check_invariants(&store);

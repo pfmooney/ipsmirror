@@ -9,11 +9,18 @@
 CREATE TABLE repo (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL UNIQUE,
+    url TEXT NOT NULL,              -- of the main source
     catalog INTEGER,                -- number of the current catalog
     last_check INTEGER,
     last_success INTEGER,
     last_error TEXT
 ) STRICT;
+
+CREATE TABLE mirror (
+    repo_id INTEGER NOT NULL REFERENCES repo ON DELETE CASCADE,
+    url TEXT NOT NULL,
+    PRIMARY KEY (repo_id, url)
+) STRICT, WITHOUT ROWID;
 
 CREATE TABLE catalog_file (
     repo_id INTEGER NOT NULL REFERENCES repo ON DELETE CASCADE,

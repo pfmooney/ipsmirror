@@ -112,8 +112,7 @@ fn new_catalog() -> Catalog {
 
 fn set_up() -> TempDir {
     let (dir, store) = open();
-    let repo = repo("a/b");
-    store.db().add_repo(&repo).unwrap();
+    let repo = add_empty_repo(&store, "a/b");
     let mut payloads: Vec<_> = (0..10).map(|i| plain_payload(&content(i))).collect();
     payloads.push(payload(b"x", b"x"));
     put_package(&store, &repo, NEW, &payloads);
@@ -216,8 +215,7 @@ fn killed_while_removing_a_repo() {
     let (_dir, store) = crash("remove repo", "rows deleted");
     assert!(store.db().status().unwrap().repos.is_empty());
     // The files that were left are not in the way of adding it again.
-    let repo = repo("a/b");
-    store.db().add_repo(&repo).unwrap();
+    let repo = add_empty_repo(&store, "a/b");
     put_package(&store, &repo, OLD, &[]);
     new_catalog().put(&store, &repo).unwrap();
     assert_eq!(attrs(&store, &repo).unwrap(), new_catalog().attrs);

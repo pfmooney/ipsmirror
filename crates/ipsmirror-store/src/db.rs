@@ -8,7 +8,7 @@ mod files;
 mod packages;
 mod query;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -64,7 +64,7 @@ impl Database {
     }
 
     /// Runs a transaction that is on disk when this returns. This is needed if
-    /// files are to be deleted afterwards.
+    /// files are to be deleted afterwards, and for what users enter.
     fn durable_transaction<T>(&self, f: impl FnOnce(&Transaction) -> Result<T>) -> Result<T> {
         let mut conn = self.lock();
         conn.pragma_update(None, "synchronous", "FULL")?;
@@ -74,15 +74,70 @@ impl Database {
     }
 }
 
+/// Where a repository is fetched from. The URLs are not checked here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sources {
+    pub main: String,
+    pub mirrors: BTreeSet<String>,
+}
+
 /// Repositories and their catalogs
 impl Database {
-    /// Makes a repository known, if it is not yet.
-    pub fn add_repo(&self, repo: &RepoName) -> Result<()> {
-        self.lock().execute(
-            "INSERT INTO repo (name) VALUES (?) ON CONFLICT DO NOTHING",
-            [repo.as_str()],
+    /// Fails with [`Error::RepoExists`] if there already is one of this name.
+    pub fn add_repo(&self, repo: &RepoName, sources: &Sources) -> Result<()> {
+        self.durable_transaction(|tx| {
+            let added = tx.execute(
+                "INSERT INTO repo (name, url) VALUES (?, ?) ON CONFLICT DO NOTHING",
+                [repo.as_str(), &sources.main],
+            )?;
+            if added == 0 {
+                return Err(Error::RepoExists(repo.clone()));
+            }
+            insert_mirrors(tx, tx.last_insert_rowid(), sources)
+        })
+    }
+
+    /// Replaces the sources of a repository, and keeps all that is stored.
+    pub fn set_sources(&self, repo: &RepoName, sources: &Sources) -> Result<()> {
+        self.durable_transaction(|tx| {
+            let id = repo_id(tx, repo)?;
+            tx.execute(
+                "UPDATE repo SET url = ? WHERE id = ?",
+                params![sources.main, id],
+            )?;
+            tx.execute("DELETE FROM mirror WHERE repo_id = ?", [id])?;
+            insert_mirrors(tx, id, sources)
+        })
+    }
+
+    /// All repositories with their sources.
+    pub fn repos(&self) -> Result<BTreeMap<RepoName, Sources>> {
+        let conn = self.lock();
+        let mut query = conn.prepare_cached(
+            "SELECT name, repo.url, mirror.url AS mirror
+            FROM repo LEFT JOIN mirror ON repo_id = repo.id",
         )?;
-        Ok(())
+        let mut rows = query.query([])?;
+        let mut repos = BTreeMap::new();
+        while let Some(row) = rows.next()? {
+            let main = row.get("url")?;
+            let sources = repos.entry(parsed(row, "name")?).or_insert(Sources {
+                main,
+                mirrors: BTreeSet::new(),
+            });
+            sources.mirrors.extend(row.get::<_, Option<_>>("mirror")?);
+        }
+        Ok(repos)
+    }
+
+    /// The publishers of the packages in the current catalog.
+    pub fn publishers(&self, repo: &RepoName) -> Result<Vec<String>> {
+        let conn = self.lock();
+        let mut query = conn.prepare_cached(
+            "SELECT DISTINCT publisher FROM catalog_package WHERE repo_id = ? ORDER BY publisher",
+        )?;
+        let publishers = query.query_map([repo_id(&conn, repo)?], |row| row.get(0))?;
+        Ok(publishers.collect::<Result<_, _>>()?)
     }
 
     pub(crate) fn check_repo(&self, repo: &RepoName) -> Result<()> {
@@ -189,6 +244,14 @@ fn repo_id(conn: &Connection, repo: &RepoName) -> Result<i64> {
         .query_row([repo.as_str()], |row| row.get(0))
         .optional()?
         .ok_or_else(|| Error::UnknownRepo(repo.clone()))
+}
+
+fn insert_mirrors(tx: &Transaction, repo_id: i64, sources: &Sources) -> Result<()> {
+    let mut insert = tx.prepare_cached("INSERT INTO mirror VALUES (?, ?)")?;
+    for url in &sources.mirrors {
+        insert.execute(params![repo_id, url])?;
+    }
+    Ok(())
 }
 
 /// Returns the ID of the repository.

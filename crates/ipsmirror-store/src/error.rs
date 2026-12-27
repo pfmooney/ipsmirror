@@ -29,6 +29,8 @@ pub enum Error {
     UnknownSchema(i64),
     #[error("unknown repository {0}")]
     UnknownRepo(RepoName),
+    #[error("repository {0} already exists")]
+    RepoExists(RepoName),
     /// No stored manifest of the repository has a usable hash for the file.
     #[error("nothing is known to verify {0} with")]
     Unverifiable(ContentHash),
