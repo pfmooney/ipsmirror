@@ -3,3 +3,13 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Core IPS types: package names, versions, and hashes
+
+mod fmri;
+mod hash;
+mod timestamp;
+mod version;
+
+pub use fmri::{Fmri, FmriError};
+pub use hash::{ContentHash, Digest, HashAlgorithm, HashError, Hasher};
+pub use timestamp::{Timestamp, TimestampError};
+pub use version::{Version, VersionError};

@@ -17,5 +17,12 @@ ipsmirror-store = { path = "crates/ipsmirror-store" }
 ipsmirror-fetch = { path = "crates/ipsmirror-fetch" }
 ipsmirror-admin-api = { path = "crates/ipsmirror-admin-api" }
 
+percent-encoding = "2.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+thiserror = "2"
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
