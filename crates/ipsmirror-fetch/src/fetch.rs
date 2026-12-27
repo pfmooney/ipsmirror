@@ -1,0 +1,336 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+use std::num::NonZeroU16;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use bytes::Bytes;
+use reqwest::header::{IF_MODIFIED_SINCE, LAST_MODIFIED};
+use reqwest::{StatusCode, Url};
+use tokio::sync::Semaphore;
+use tokio::time::{Instant, sleep};
+use tracing::debug;
+
+use crate::source::{Permit, Source};
+use crate::{Error, Priority, Request, Size, SourceConfig};
+
+/// Short, as clients may have to wait this long to find out that a source is
+/// down.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long to wait for a response to start, or for more of its body.
+const STALL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The wait before asking the main source a second time.
+const RETRY_DELAY: Duration = Duration::from_millis(500);
+
+/// The connection pool and total request limit shared by all repos.
+#[derive(Clone)]
+pub struct Client {
+    http: reqwest::Client,
+    slots: Arc<Semaphore>,
+}
+
+impl Client {
+    /// Allows up to `max_requests` requests in parallel, over all sources. This
+    /// should be more than any source allows, as one that is slow could otherwise
+    /// block all others.
+    pub fn new(max_requests: NonZeroU16) -> Result<Self, Error> {
+        // The number of idle connections needs no limit of its own: they are
+        // only opened for requests, whose number is limited.
+        let http = reqwest::Client::builder()
+            .user_agent(concat!("ipsmirror/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(STALL_TIMEOUT)
+            // Drops dead HTTP/2 connections, which would otherwise be used over
+            // and over again. Not all systems have a TCP timeout for that.
+            .http2_keep_alive_interval(STALL_TIMEOUT)
+            .build()
+            .map_err(Error::Client)?;
+        Ok(Self {
+            http,
+            slots: Arc::new(Semaphore::new(max_requests.get().into())),
+        })
+    }
+}
+
+/// The sources of one repo.
+pub struct Upstream {
+    client: Client,
+    main: Arc<Source>,
+    mirrors: Vec<Arc<Source>>,
+}
+
+impl Upstream {
+    pub fn new(
+        client: Client,
+        main: &SourceConfig,
+        mirrors: &[SourceConfig],
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            client,
+            main: Arc::new(Source::new(main, true)?),
+            mirrors: mirrors
+                .iter()
+                .map(|mirror| Source::new(mirror, false).map(Arc::new))
+                .collect::<Result<_, _>>()?,
+        })
+    }
+
+    /// Whether the main source could not be reached. This is updated in the
+    /// background, so that there is no need to try. A source that was not used
+    /// yet is assumed to be up.
+    pub fn is_main_down(&self) -> bool {
+        self.main.is_down()
+    }
+
+    /// Prepares a request.
+    pub fn fetch(&self, request: Request, priority: Priority, size: Size) -> Fetch {
+        let mut untried = match request {
+            Request::File(_) => self.mirrors.clone(),
+            _ => Vec::new(),
+        };
+        untried.push(self.main.clone());
+        Fetch {
+            client: self.client.clone(),
+            request,
+            priority,
+            size,
+            untried,
+            last_resort: Some(self.main.clone()),
+        }
+    }
+}
+
+/// A request that can be repeated until one of the sources has given a
+/// satisfying response.
+pub struct Fetch {
+    client: Client,
+    request: Request,
+    priority: Priority,
+    size: Size,
+    untried: Vec<Arc<Source>>,
+    /// The main source. It gets a second chance once all have been tried, as
+    /// nothing can replace it.
+    last_resort: Option<Arc<Source>>,
+}
+
+impl Fetch {
+    /// Returns the response of the best source that was not tried yet. Sources
+    /// that fail to give one are skipped.
+    ///
+    /// Call this again if the body turns out to be incomplete or wrong. It
+    /// fails once there is no source left, and does not wait for sources that
+    /// are known to be down.
+    pub async fn next_response(&mut self) -> Result<Response, Error> {
+        self.attempt(None).await
+    }
+
+    /// Like [`next_response`](Self::next_response), but returns `None` if there
+    /// was no change since the given time, normally a former
+    /// [`Response::last_modified`].
+    pub async fn next_if_modified(&mut self, since: SystemTime) -> Result<Option<Response>, Error> {
+        let response = self.attempt(Some(since)).await?;
+        if response.status() == StatusCode::NOT_MODIFIED {
+            response.finish(Ok(()));
+            return Ok(None);
+        }
+        Ok(Some(response))
+    }
+
+    async fn attempt(&mut self, since: Option<SystemTime>) -> Result<Response, Error> {
+        let mut last_error = None;
+        while let Some(source) = self.next_source() {
+            let url = source.url(&self.request)?;
+            // When the source goes down, this ends requests waiting for a permit
+            // as well as those already sent. It is checked first, as the former
+            // would otherwise get the permits of the latter, and connect.
+            let result = tokio::select! {
+                biased;
+                () = source.goes_down() => continue,
+                result = self.request(&source, url, since) => result,
+            };
+            match result {
+                Err(error) if !error.is_refusal() => last_error = Some(error),
+                Err(error) if !source.is_main() => debug!(%error, "mirror refused a request"),
+                result => return result,
+            }
+        }
+        Err(last_error.unwrap_or_else(|| Error::NoSource(self.request.to_string())))
+    }
+
+    /// Takes the best source from those left.
+    fn next_source(&mut self) -> Option<Arc<Source>> {
+        let ranks = self.untried.iter().map(|source| source.rank(self.size));
+        let best = ranks
+            .zip(0..)
+            .filter_map(|(rank, index)| Some((rank?, index)))
+            .min();
+        let Some((_, index)) = best else {
+            return self.last_resort.take_if(|source| !source.is_down());
+        };
+        let source = self.untried.remove(index);
+        source.picked();
+        Some(source)
+    }
+
+    async fn request(
+        &self,
+        source: &Arc<Source>,
+        url: Url,
+        since: Option<SystemTime>,
+    ) -> Result<Response, Error> {
+        let http = &self.client.http;
+        let mut request = http.get(url.clone());
+        if let Some(since) = since {
+            request = request.header(IF_MODIFIED_SINCE, httpdate::fmt_http_date(since));
+        }
+        if self.last_resort.is_none() {
+            sleep(RETRY_DELAY).await;
+        }
+
+        // Searches can take long, and tell nothing about how files are served.
+        let is_search = matches!(self.request, Request::Search(_));
+        let measured = (!is_search).then(|| source.clone());
+
+        let permit = source.acquire(&self.client.slots, self.priority).await;
+        let started = Instant::now();
+        let http = match request.send().await {
+            Ok(response) => response,
+            Err(error) => {
+                let is_unreachable = error.is_connect() || error.is_timeout() && !is_search;
+                let error = Error::Http {
+                    url: url.to_string(),
+                    error: error.without_url(),
+                };
+                if is_unreachable {
+                    source.unreachable(started, &error, http);
+                } else if let Some(source) = measured {
+                    source.failed(started, &error);
+                }
+                return Err(error);
+            }
+        };
+        source.answered();
+        if let Err(error) = self.check(&http, since.is_some()) {
+            if let Some(source) = measured.filter(|_| !error.is_refusal()) {
+                source.failed(started, &error);
+            }
+            return Err(error);
+        }
+        Ok(Response {
+            url: url.to_string(),
+            content_length: http.content_length(),
+            http,
+            measured,
+            permit: Some(permit),
+            max_size: self.size.limit(),
+            started,
+            latency: started.elapsed(),
+            received: 0,
+            transfer: Duration::ZERO,
+        })
+    }
+
+    /// Decides by the headers whether the body is wanted.
+    fn check(&self, response: &reqwest::Response, conditional: bool) -> Result<(), Error> {
+        let url = || response.url().to_string();
+        let status = response.status();
+        if !(status.is_success() || conditional && status == StatusCode::NOT_MODIFIED) {
+            return Err(Error::Status { url: url(), status });
+        }
+        let max_size = self.size.limit();
+        if response.content_length() > Some(max_size) {
+            return Err(Error::TooLarge {
+                url: url(),
+                max_size,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// A response whose body is still to be read with [`chunk`](Self::chunk).
+///
+/// It counts towards the limits on parallel requests until the end of the body
+/// was reached, or it is dropped. Pass the result to [`finish`](Self::finish).
+pub struct Response {
+    url: String,
+    http: reqwest::Response,
+    /// The source, if the response counts in its statistics.
+    measured: Option<Arc<Source>>,
+    /// `None` after the end of the body or an error.
+    permit: Option<Permit>,
+    content_length: Option<u64>,
+    max_size: u64,
+    started: Instant,
+    latency: Duration,
+    received: u64,
+    /// From the headers to the last data received.
+    transfer: Duration,
+}
+
+impl Response {
+    /// Tells whether a search had results (200) or not (204).
+    pub fn status(&self) -> StatusCode {
+        self.http.status()
+    }
+
+    /// The size of the body, if known in advance.
+    pub fn content_length(&self) -> Option<u64> {
+        self.content_length
+    }
+
+    pub fn last_modified(&self) -> Option<SystemTime> {
+        let value = self.http.headers().get(LAST_MODIFIED)?;
+        httpdate::parse_http_date(value.to_str().ok()?).ok()
+    }
+
+    /// Returns the next part of the body exactly as received, or `None` at its
+    /// end. After an error, the response is of no further use.
+    pub async fn chunk(&mut self) -> Result<Option<Bytes>, Error> {
+        let error = match self.http.chunk().await {
+            Ok(Some(chunk)) => {
+                self.received += chunk.len() as u64;
+                self.transfer = self.started.elapsed() - self.latency;
+                if let Some(source) = &self.measured {
+                    source.progressed(self.latency, self.received, self.transfer);
+                }
+                if self.received <= self.max_size {
+                    return Ok(Some(chunk));
+                }
+                Error::TooLarge {
+                    url: self.url.clone(),
+                    max_size: self.max_size,
+                }
+            }
+            Ok(None) => {
+                self.permit = None;
+                return Ok(None);
+            }
+            Err(error) => Error::Http {
+                url: self.url.clone(),
+                error: error.without_url(),
+            },
+        };
+        self.permit = None;
+        if let Some(source) = &self.measured {
+            source.failed(self.started, &error);
+        }
+        Err(error)
+    }
+
+    /// Records whether the source sent complete and correct data. Without this,
+    /// as when a request is cancelled, the response tells nothing about it.
+    pub fn finish(self, result: Result<(), &(dyn std::error::Error + 'static)>) {
+        let Some(source) = self.measured else {
+            return;
+        };
+        match result {
+            Ok(()) => source.succeeded(self.latency, self.received, self.transfer),
+            Err(error) => source.failed(self.started, error),
+        }
+    }
+}
