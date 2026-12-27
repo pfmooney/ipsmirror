@@ -9,7 +9,7 @@ mod hash;
 mod timestamp;
 mod version;
 
-pub use fmri::{Fmri, FmriError};
+pub use fmri::{Fmri, FmriError, is_valid_publisher};
 pub use hash::{ContentHash, Digest, HashAlgorithm, HashError, Hasher};
 pub use timestamp::{Timestamp, TimestampError};
 pub use version::{Version, VersionError};

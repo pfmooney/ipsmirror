@@ -24,9 +24,12 @@ pub enum PayloadError {
 pub struct Payload {
     /// The name to request the file by.
     pub name: ContentHash,
-    /// Known hashes of the file as transferred.
+    /// Known hashes of the file as transferred. May contain multiple entries
+    /// for the same algorithm (including duplicates or conflicting values).
     pub compressed: Vec<Digest>,
-    /// Known hashes of the file after decompression.
+    /// Known hashes of the file after decompression. May contain multiple
+    /// entries for the same algorithm (including duplicates or conflicting
+    /// values).
     pub uncompressed: Vec<Digest>,
     /// Size after decompression.
     pub size: Option<u64>,
@@ -37,10 +40,18 @@ pub struct Payload {
 const SHA2: [HashAlgorithm; 2] = [HashAlgorithm::Sha256, HashAlgorithm::Sha512t256];
 
 pub(crate) fn payloads(action: &Action) -> Vec<Result<Payload, PayloadError>> {
-    let content = name(action).map(|name| content(action, name));
-    let chain = match chain(action) {
-        Ok(chain) => chain.into_iter().map(Ok).collect(),
-        Err(error) => vec![Err(error)],
+    let has_content = matches!(action.kind(), "file" | "license" | "signature");
+    let content = has_content
+        .then(|| name(action))
+        .flatten()
+        .map(|name| content(action, name));
+    let chain = if action.kind() == "signature" {
+        match chain(action) {
+            Ok(chain) => chain.into_iter().map(Ok).collect(),
+            Err(error) => vec![Err(error)],
+        }
+    } else {
+        Vec::new()
     };
     content.into_iter().chain(chain).collect()
 }
@@ -63,7 +74,7 @@ fn content(action: &Action, name: &str) -> Result<Payload, PayloadError> {
     let mut uncompressed: Vec<_> = name_digest(&name).into_iter().collect();
     let mut compressed = Vec::new();
 
-    if let Some(value) = action.value("chash") {
+    for value in action.values("chash") {
         compressed.push(digest(HashAlgorithm::Sha1, value)?);
     }
     for algorithm in SHA2 {
@@ -88,9 +99,12 @@ fn content(action: &Action, name: &str) -> Result<Payload, PayloadError> {
             "gzip" => &mut compressed,
             _ => continue,
         };
-        if let Ok(algorithm) = algorithm.parse() {
-            digests.push(digest(algorithm, value)?);
-        }
+        let algorithm = match algorithm {
+            "sha256" => HashAlgorithm::Sha256,
+            "sha512t_256" => HashAlgorithm::Sha512t256,
+            _ => continue,
+        };
+        digests.push(digest(algorithm, value)?);
     }
 
     Ok(Payload {
@@ -183,7 +197,13 @@ fn digest(algorithm: HashAlgorithm, value: &str) -> Result<Digest, HashError> {
 }
 
 fn size(key: &'static str, value: &str) -> Result<u64, PayloadError> {
-    value.parse().map_err(|_| PayloadError::Size {
+    if !value.is_empty()
+        && value.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(size) = value.parse()
+    {
+        return Ok(size);
+    }
+    Err(PayloadError::Size {
         key,
         value: value.to_owned(),
     })
@@ -320,8 +340,31 @@ mod tests {
 
     #[test]
     fn no_payload() {
+        let name = hex('a', 40);
+        let sha2 = hex('b', 64);
         assert!(all("dir path=usr").is_empty());
         assert!(all("signature algorithm=sha256 value=00 chain=\"\"").is_empty());
+        assert!(all("set chain=something").is_empty());
+        assert!(all(&format!("set chain={name}")).is_empty());
+        assert!(all(&format!("set pkg.content-hash=file:sha256:{sha2}")).is_empty());
+        assert!(all(&format!("dir path=usr chain={name}")).is_empty());
+    }
+
+    #[test]
+    fn duplicate_chash_and_sha1_content_hash() {
+        let (name, c1, c2) = (hex('a', 40), hex('b', 40), hex('c', 40));
+        let payloads = all(&format!(
+            "file {name} chash={c1} chash={c2} path=x pkg.content-hash=file:sha-1:{c1}"
+        ));
+        let [Ok(p)] = &payloads[..] else {
+            panic!("{payloads:?}")
+        };
+        assert_eq!(
+            strings(&p.compressed),
+            [format!("sha1:{c1}"), format!("sha1:{c2}")]
+        );
+        // `pkg.content-hash` only defines SHA-2 algorithms, not `sha-1`.
+        assert_eq!(strings(&p.uncompressed), [format!("sha1:{name}")]);
     }
 
     #[test]
@@ -337,6 +380,14 @@ mod tests {
         ));
         assert!(matches!(
             all(&format!("file {name} pkg.size=-1"))[..],
+            [Err(PayloadError::Size { .. })]
+        ));
+        assert!(matches!(
+            all(&format!("file {name} pkg.size=+10"))[..],
+            [Err(PayloadError::Size { .. })]
+        ));
+        assert!(matches!(
+            all(&format!("file {name} pkg.size=18446744073709551616"))[..],
             [Err(PayloadError::Size { .. })]
         ));
         assert!(matches!(

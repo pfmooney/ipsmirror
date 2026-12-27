@@ -5,7 +5,7 @@
 use ips_types::{ContentHash, Digest, HashAlgorithm, Hasher};
 use serde::Deserialize;
 
-use crate::attrs::sha1;
+use crate::attrs::{non_null_string, sha1};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SignatureError {
@@ -13,6 +13,8 @@ pub enum SignatureError {
     Unsigned,
     #[error("catalog file does not end with a valid signature")]
     Malformed,
+    #[error("unsupported catalog signature algorithm {0}")]
+    UnsupportedAlgorithm(HashAlgorithm),
     #[error("catalog file has signature {actual}, expected {expected}")]
     Mismatch {
         expected: ContentHash,
@@ -28,7 +30,14 @@ const KEY: &[u8] = b"\"_SIGNATURE\":";
 /// Both the signature inside the file and `listed`, the one that
 /// `catalog.attrs` has for it, must match if they exist. Having neither is an
 /// error. For `catalog.attrs` itself, `listed` is `None`.
+///
+/// `listed`, if provided, must be a SHA-1 digest.
 pub fn verify(file: &[u8], listed: Option<&Digest>) -> Result<Digest, SignatureError> {
+    if let Some(listed) = listed
+        && listed.algorithm() != HashAlgorithm::Sha1
+    {
+        return Err(SignatureError::UnsupportedAlgorithm(listed.algorithm()));
+    }
     let (signed, embedded) = split_signature(file)?;
     if embedded.is_none() && listed.is_none() {
         return Err(SignatureError::Unsigned);
@@ -71,7 +80,7 @@ enum Signed<'a> {
 fn split_signature(file: &[u8]) -> Result<(Signed<'_>, Option<Digest>), SignatureError> {
     #[derive(Deserialize)]
     struct Signatures {
-        #[serde(rename = "sha-1")]
+        #[serde(default, rename = "sha-1", deserialize_with = "non_null_string")]
         sha1: Option<String>,
     }
 
@@ -79,11 +88,14 @@ fn split_signature(file: &[u8]) -> Result<(Signed<'_>, Option<Digest>), Signatur
     let Some(start) = file.windows(KEY.len()).rposition(|window| window == KEY) else {
         return Ok((Signed::WholeFile, None));
     };
-    let signatures: Signatures = file[start + KEY.len()..]
-        .trim_ascii_end()
-        .strip_suffix(b"}")
-        .and_then(|json| serde_json::from_slice(json).ok())
+    let tail = file[start + KEY.len()..]
+        .strip_suffix(b"}\n")
         .ok_or(SignatureError::Malformed)?;
+    if !tail.trim_ascii_start().starts_with(b"{") {
+        return Err(SignatureError::Malformed);
+    }
+    let signatures: Signatures =
+        serde_json::from_slice(tail).map_err(|_| SignatureError::Malformed)?;
     let embedded = signatures
         .sha1
         .map(|value| sha1(&value))
@@ -91,7 +103,18 @@ fn split_signature(file: &[u8]) -> Result<(Signed<'_>, Option<Digest>), Signatur
         .map_err(|_| SignatureError::Malformed)?;
 
     let prefix = &file[..start];
-    let prefix = prefix.strip_suffix(b",").unwrap_or(prefix);
+    if !prefix.starts_with(b"{") {
+        return Err(SignatureError::Malformed);
+    }
+    let prefix = if prefix == b"{" {
+        prefix
+    } else {
+        let stripped = prefix.strip_suffix(b",").ok_or(SignatureError::Malformed)?;
+        if stripped == b"{" {
+            return Err(SignatureError::Malformed);
+        }
+        stripped
+    };
     Ok((Signed::Prefix(prefix), embedded))
 }
 
@@ -153,14 +176,36 @@ mod tests {
     #[test]
     fn malformed() {
         let signed = sign("{\"a\":1}\n");
+        let empty_hash = digest(b"{}\n");
+        let obj_hash = digest(b"{\"a\":1}\n");
         let hash = digest(b"");
+        let missing_comma = format!(
+            "{{\"a\":1\"_SIGNATURE\":{{\"sha-1\":\"{}\"}}}}\n",
+            obj_hash.value()
+        );
+        let leading_comma = format!(
+            "{{,\"_SIGNATURE\":{{\"sha-1\":\"{}\"}}}}\n",
+            empty_hash.value()
+        );
+        let no_open_brace = format!(
+            "\"_SIGNATURE\":{{\"sha-1\":\"{}\"}}}}\n",
+            digest(b"}\n").value()
+        );
+        let no_newline = signed.strip_suffix('\n').unwrap();
+        let trailing_space = format!("{signed} ");
         for file in [
             &signed[..signed.len() - 2],
+            no_newline,
+            &trailing_space,
+            &missing_comma,
+            &leading_comma,
+            &no_open_brace,
             &signed.replace("}}", "},\"b\":2}"),
             &format!("{{\"a\":{signed}}}"),
             "{\"_SIGNATURE\":",
-            "{\"_SIGNATURE\":{\"sha-1\":\"x\"}}",
-            "{\"_SIGNATURE\":[]}",
+            "{\"_SIGNATURE\":{\"sha-1\":\"x\"}}\n",
+            "{\"_SIGNATURE\":{\"sha-1\":null}}\n",
+            "{\"_SIGNATURE\":[]}\n",
         ] {
             assert_eq!(
                 verify(file.as_bytes(), Some(&hash)),
@@ -169,6 +214,12 @@ mod tests {
             );
         }
         assert_eq!(verify(b"", None), Err(SignatureError::Unsigned));
+
+        let sha256 = Digest::new(HashAlgorithm::Sha256, "a".repeat(64).parse().unwrap()).unwrap();
+        assert_eq!(
+            verify(signed.as_bytes(), Some(&sha256)),
+            Err(SignatureError::UnsupportedAlgorithm(HashAlgorithm::Sha256))
+        );
     }
 
     #[test]

@@ -99,10 +99,15 @@ fn manifest(fmri: &str, payloads: &[Payload]) -> Vec<u8> {
     for payload in payloads {
         write!(text, "file {}", payload.name).unwrap();
         for digest in &payload.compressed {
-            write!(text, " pkg.content-hash=gzip:{digest}").unwrap();
+            match digest.algorithm() {
+                HashAlgorithm::Sha1 => write!(text, " chash={}", digest.value()).unwrap(),
+                _ => write!(text, " pkg.content-hash=gzip:{digest}").unwrap(),
+            }
         }
         for digest in &payload.uncompressed {
-            write!(text, " pkg.content-hash=file:{digest}").unwrap();
+            if digest.algorithm() != HashAlgorithm::Sha1 {
+                write!(text, " pkg.content-hash=file:{digest}").unwrap();
+            }
         }
         if let Some(size) = payload.compressed_size {
             write!(text, " pkg.csize={size}").unwrap();
@@ -162,7 +167,7 @@ fn add_repo(store: &Store, name: &str, payloads: &[Payload]) -> RepoName {
 fn sign(object: &str) -> (Vec<u8>, String) {
     let signature = sha1(format!("{object}\n").as_bytes()).value().to_string();
     let open_object = object.strip_suffix('}').unwrap();
-    let signed = format!(r#"{open_object},"_SIGNATURE":{{"sha-1":"{signature}"}}}}"#);
+    let signed = format!("{open_object},\"_SIGNATURE\":{{\"sha-1\":\"{signature}\"}}}}\n");
     (signed.into_bytes(), signature)
 }
 

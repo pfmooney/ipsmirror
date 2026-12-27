@@ -3,18 +3,19 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use ips_types::{Digest, Fmri, FmriError};
 use serde::Deserialize;
-use serde_json::Value;
+use serde::de::{IgnoredAny, MapAccess, Visitor};
 
 use crate::CatalogError;
-use crate::attrs::sha1;
+use crate::attrs::{non_null_string, sha1};
 
 /// One package version, as listed in a catalog.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Package {
-    /// Always has a publisher and a version.
+    /// Produced by [`CatalogPart::packages`] with both a publisher and a version.
     pub fmri: Fmri,
     /// SHA-1 of the complete manifest file. Only `catalog.base.C` has these.
     pub manifest_digest: Option<Digest>,
@@ -27,21 +28,51 @@ pub struct CatalogPart(Vec<(String, BTreeMap<String, Vec<RawEntry>>)>);
 #[derive(Debug, Clone, Deserialize)]
 struct RawEntry {
     version: String,
-    #[serde(rename = "signature-sha-1")]
+    #[serde(
+        default,
+        rename = "signature-sha-1",
+        deserialize_with = "non_null_string"
+    )]
     manifest_digest: Option<String>,
+}
+
+struct RawPart(Vec<(String, BTreeMap<String, Vec<RawEntry>>)>);
+
+impl<'de> Deserialize<'de> for RawPart {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PartVisitor;
+
+        impl<'de> Visitor<'de> for PartVisitor {
+            type Value = RawPart;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a catalog part JSON object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut publishers = BTreeMap::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    // Such keys hold metadata about the file instead of a publisher.
+                    if key.starts_with('_') {
+                        let _: IgnoredAny = map.next_value()?;
+                    } else {
+                        let stems: BTreeMap<String, Vec<RawEntry>> = map.next_value()?;
+                        publishers.insert(key, stems);
+                    }
+                }
+                Ok(RawPart(publishers.into_iter().collect()))
+            }
+        }
+
+        deserializer.deserialize_map(PartVisitor)
+    }
 }
 
 impl CatalogPart {
     /// Parses a part, without verifying its signature.
     pub fn parse(json: &[u8]) -> Result<Self, CatalogError> {
-        let members: BTreeMap<String, Value> = serde_json::from_slice(json)?;
-        members
-            .into_iter()
-            // Such keys hold metadata about the file instead of a publisher.
-            .filter(|(key, _)| !key.starts_with('_'))
-            .map(|(publisher, stems)| Ok((publisher, serde_json::from_value(stems)?)))
-            .collect::<Result<_, _>>()
-            .map(Self)
+        let raw: RawPart = serde_json::from_slice(json)?;
+        Ok(Self(raw.0))
     }
 
     /// All listed package versions, each validated separately.
@@ -98,7 +129,14 @@ mod tests {
 
     #[test]
     fn rejects_invalid() {
-        for json in ["", "[]", "{", r#"{"p":[]}"#, r#"{"p":{"a":[{}]}}"#] {
+        for json in [
+            "",
+            "[]",
+            "{",
+            r#"{"p":[]}"#,
+            r#"{"p":{"a":[{}]}}"#,
+            r#"{"p":{"a":[{"version":"1","signature-sha-1":null}]}}"#,
+        ] {
             assert!(CatalogPart::parse(json.as_bytes()).is_err(), "{json}");
         }
         assert_eq!(CatalogPart::parse(b"{}").unwrap().packages().count(), 0);

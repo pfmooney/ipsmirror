@@ -82,13 +82,20 @@ impl FromStr for Version {
         let (s, branch) = split_optional(s, '-');
         let (release, build_release) = split_optional(s, ',');
 
-        if timestamp.is_some_and(|t| t.contains('.')) {
-            return Err(VersionError::FractionalSeconds);
-        }
+        let timestamp = match timestamp {
+            Some(raw) => {
+                let parsed: Timestamp = raw.parse()?;
+                if raw.contains('.') {
+                    return Err(VersionError::FractionalSeconds);
+                }
+                Some(parsed)
+            }
+            None => None,
+        };
         Ok(Self {
             release: release.parse()?,
             branch: branch.map(str::parse).transpose()?,
-            timestamp: timestamp.map(str::parse).transpose()?,
+            timestamp,
             build_release: match build_release {
                 Some(build_release) => build_release.parse()?,
                 None => DotSequence(vec![5, 11]),
@@ -168,10 +175,24 @@ mod tests {
         }
         // A higher build release does not make a version newer.
         assert!(version("1.0,6.0-1") < version("1.0,5.11-2"));
+        // Build release breaks ties when everything else matches.
+        assert!(version("1.0,5.10-1") < version("1.0,5.11-1"));
+        assert_eq!(
+            version("18446744073709551615").to_string(),
+            "18446744073709551615,5.11"
+        );
     }
 
     #[test]
     fn rejects_invalid() {
+        assert!(matches!(
+            "1.0:not.a.time".parse::<Version>(),
+            Err(VersionError::Timestamp(_))
+        ));
+        assert_eq!(
+            "1.0:20260101T000000.000000Z".parse::<Version>(),
+            Err(VersionError::FractionalSeconds)
+        );
         for s in [
             "",
             ",5.11",
@@ -194,6 +215,7 @@ mod tests {
             "1.0 ",
             "1.0\n",
             "1.0/..",
+            "18446744073709551616",
             "99999999999999999999999",
         ] {
             assert!(s.parse::<Version>().is_err(), "{s:?}");

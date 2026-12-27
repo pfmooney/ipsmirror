@@ -26,6 +26,22 @@ pub struct Timestamp {
 }
 
 impl Timestamp {
+    /// Whole seconds since `1970-01-01T00:00:00Z` (truncated toward negative
+    /// infinity, ignoring microseconds).
+    pub fn unix_seconds(&self) -> i64 {
+        let y = i64::from(self.year) - i64::from(self.month <= 2);
+        let era = y.div_euclid(400);
+        let yoe = y.rem_euclid(400);
+        let m = i64::from(self.month);
+        let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + i64::from(self.day) - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = era * 146_097 + doe - 719_468;
+        days * 86_400
+            + i64::from(self.hour) * 3600
+            + i64::from(self.minute) * 60
+            + i64::from(self.second)
+    }
+
     fn parse(s: &str) -> Option<Self> {
         let (date, time) = s.strip_suffix('Z')?.split_once('T')?;
         let (time, micros) = match time.split_once('.') {
@@ -103,8 +119,25 @@ mod tests {
             "20261220T224429Z",
             "20261220T224429.004946Z",
             "20240229T000000Z",
+            "20000229T000000Z",
         ] {
             assert_eq!(s.parse::<Timestamp>().unwrap().to_string(), s);
+        }
+    }
+
+    #[test]
+    fn unix_seconds_values() {
+        for (s, expected) in [
+            ("19700101T000000Z", 0),
+            ("19691231T235959Z", -1),
+            ("20000229T000000Z", 951_782_400),
+            ("20261220T224429.984946Z", 1_797_806_669),
+        ] {
+            assert_eq!(
+                s.parse::<Timestamp>().unwrap().unix_seconds(),
+                expected,
+                "{s}"
+            );
         }
     }
 
@@ -123,6 +156,7 @@ mod tests {
             "20261220T224429",
             "20261320T224429Z",
             "20260229T000000Z",
+            "19000229T000000Z",
             "20260200T000000Z",
             "20261220T244429Z",
             "20261220T226029Z",

@@ -98,7 +98,7 @@ impl Fmri {
 }
 
 /// Accepts host names, and IPv6 addresses in brackets.
-fn is_valid_publisher(s: &str) -> bool {
+pub fn is_valid_publisher(s: &str) -> bool {
     if let Some(address) = s.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
         return address.parse::<Ipv6Addr>().is_ok();
     }
@@ -257,5 +257,18 @@ mod tests {
         ] {
             assert!(Fmri::from_url_segment(s).is_err(), "{s:?}");
         }
+    }
+
+    #[test]
+    fn empty_publisher_in_new_is_rejected() {
+        assert_eq!(
+            Fmri::new(Some(""), "a", None),
+            Err(FmriError::Publisher(String::new()))
+        );
+        assert!(!is_valid_publisher(""));
+        assert!(!is_valid_publisher(".example"));
+        assert!(!is_valid_publisher("bad!pub"));
+        assert!(is_valid_publisher("omnios"));
+        assert!(is_valid_publisher("[::1]"));
     }
 }

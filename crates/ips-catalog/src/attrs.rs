@@ -23,24 +23,39 @@ impl CatalogFile {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    fn parse_part(s: &str) -> Result<Self, CatalogError> {
+        let mut fields = s.splitn(3, '.');
+        let valid = matches!(
+            (fields.next(), fields.next(), fields.next()),
+            (Some("catalog"), Some(part), Some(locale)) if is_word(part) && is_locale(locale)
+        );
+        if valid && s.len() <= 255 {
+            Ok(Self(s.to_owned()))
+        } else {
+            Err(CatalogError::FileName(s.to_owned()))
+        }
+    }
+
+    fn parse_update(s: &str) -> Result<Self, CatalogError> {
+        let mut fields = s.splitn(3, '.');
+        let valid = matches!(
+            (fields.next(), fields.next(), fields.next()),
+            (Some("update"), Some(hour), Some(locale)) if is_hour(hour) && is_locale(locale)
+        );
+        if valid && s.len() <= 255 {
+            Ok(Self(s.to_owned()))
+        } else {
+            Err(CatalogError::FileName(s.to_owned()))
+        }
+    }
 }
 
 impl FromStr for CatalogFile {
     type Err = CatalogError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let mut fields = s.splitn(3, '.');
-        let valid = match (fields.next(), fields.next(), fields.next()) {
-            (Some("catalog"), Some(part), Some(locale)) => is_word(part) && is_locale(locale),
-            (Some("update"), Some(hour), Some(locale)) => is_hour(hour) && is_locale(locale),
-            _ => false,
-        };
-        // 255 bytes is the usual limit for file names.
-        if valid && s.len() <= 255 {
-            Ok(Self(s.to_owned()))
-        } else {
-            Err(CatalogError::FileName(s.to_owned()))
-        }
+        Self::parse_part(s).or_else(|_| Self::parse_update(s))
     }
 }
 
@@ -55,14 +70,12 @@ fn is_locale(s: &str) -> bool {
     s.split(['.', '@']).all(is_word)
 }
 
-/// Checks for the format `YYYYMMDDTHHZ`.
+/// Checks for a valid calendar date and hour in the format `YYYYMMDDTHHZ`.
 fn is_hour(s: &str) -> bool {
     s.len() == 12
-        && s.bytes().enumerate().all(|(i, b)| match i {
-            8 => b == b'T',
-            11 => b == b'Z',
-            _ => b.is_ascii_digit(),
-        })
+        && s.is_ascii()
+        && s.ends_with('Z')
+        && format!("{}0000Z", &s[..11]).parse::<Timestamp>().is_ok()
 }
 
 impl Borrow<str> for CatalogFile {
@@ -109,7 +122,11 @@ struct RawAttrs {
 #[serde(rename_all = "kebab-case")]
 struct RawFileInfo {
     last_modified: Option<String>,
-    #[serde(rename = "signature-sha-1")]
+    #[serde(
+        default,
+        rename = "signature-sha-1",
+        deserialize_with = "non_null_string"
+    )]
     signature: Option<String>,
 }
 
@@ -120,15 +137,17 @@ impl CatalogAttrs {
         if raw.version != 1 {
             return Err(CatalogError::UnsupportedVersion(raw.version));
         }
+        let mut files = BTreeMap::new();
+        for (name, info) in raw.parts {
+            files.insert(CatalogFile::parse_part(&name)?, info.try_into()?);
+        }
+        for (name, info) in raw.updates {
+            files.insert(CatalogFile::parse_update(&name)?, info.try_into()?);
+        }
         Ok(Self {
             last_modified: timestamp(raw.last_modified)?,
             package_version_count: raw.package_version_count,
-            files: raw
-                .parts
-                .into_iter()
-                .chain(raw.updates)
-                .map(|(name, info)| Ok((name.parse()?, info.try_into()?)))
-                .collect::<Result<_, CatalogError>>()?,
+            files,
         })
     }
 }
@@ -150,6 +169,12 @@ fn timestamp(value: Option<String>) -> Result<Option<Timestamp>, CatalogError> {
 
 pub(crate) fn sha1(value: &str) -> Result<Digest, CatalogError> {
     Ok(Digest::new(HashAlgorithm::Sha1, value.parse()?)?)
+}
+
+pub(crate) fn non_null_string<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
 }
 
 #[cfg(test)]
@@ -179,6 +204,8 @@ mod tests {
             "../catalog.base.C",
             "update.20261220T22.C",
             "update.2026122\u{0660}T2Z.C",
+            "update.00009999T99Z.C",
+            "update.20260229T12Z.C",
             "other.base.C",
             &format!("catalog.base.{}", "x".repeat(300)),
         ] {
@@ -221,7 +248,10 @@ mod tests {
             (r#"{"../x":{}}"#, "{}", 1),
             (r#"{"catalog.attrs":{}}"#, "{}", 1),
             (r#"{"catalog.base.C":{"signature-sha-1":"x"}}"#, "{}", 1),
+            (r#"{"catalog.base.C":{"signature-sha-1":null}}"#, "{}", 1),
             (r#"{"catalog.base.C":{"last-modified":"x"}}"#, "{}", 1),
+            (r#"{"update.20261220T22Z.C":{}}"#, "{}", 1),
+            ("{}", r#"{"catalog.base.C":{}}"#, 1),
         ] {
             assert!(
                 attrs(parts, updates, version).is_err(),

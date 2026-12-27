@@ -220,8 +220,17 @@ mod tests {
     #[test]
     fn digest_checks_length() {
         let sha1: ContentHash = "a9993e364706816aba3e25717850c26c9cd0d89d".parse().unwrap();
+        let sha2: ContentHash = "a".repeat(64).parse().unwrap();
+        let sha384: ContentHash = "b".repeat(96).parse().unwrap();
+        let sha512: ContentHash = "c".repeat(128).parse().unwrap();
+        assert_eq!(sha384.as_str().len(), 96);
+        assert_eq!(sha512.as_str().len(), 128);
+
         assert!(Digest::new(HashAlgorithm::Sha1, sha1.clone()).is_ok());
         assert!(Digest::new(HashAlgorithm::Sha256, sha1).is_err());
+        assert!(Digest::new(HashAlgorithm::Sha256, sha2.clone()).is_ok());
+        assert!(Digest::new(HashAlgorithm::Sha512t256, sha2).is_ok());
+        assert!(Digest::new(HashAlgorithm::Sha512t256, sha384).is_err());
     }
 
     #[test]

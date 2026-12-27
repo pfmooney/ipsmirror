@@ -62,7 +62,7 @@ fn sign(content: Value) -> Vec<u8> {
     let signature = hasher.finish();
     let content = content.strip_suffix('}').unwrap();
     let signature = signature.value();
-    format!(r#"{content},"_SIGNATURE":{{"sha-1":"{signature}"}}}}"#).into_bytes()
+    format!("{content},\"_SIGNATURE\":{{\"sha-1\":\"{signature}\"}}}}\n").into_bytes()
 }
 
 /// A `catalog.attrs` that lists only the base part.

@@ -9,6 +9,8 @@ const QUOTES: [char; 2] = ['"', '\''];
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ActionError {
+    #[error("invalid action type {0:?}")]
+    InvalidKind(String),
     #[error("action has no attributes")]
     NoAttributes,
     #[error("attribute has no name")]
@@ -89,6 +91,9 @@ impl FromStr for Action {
             .find(WHITESPACE)
             .map(|end| s.split_at(end))
             .ok_or(ActionError::NoAttributes)?;
+        if kind.is_empty() || kind.contains(|c| c == '=' || QUOTES.contains(&c)) {
+            return Err(ActionError::InvalidKind(kind.to_owned()));
+        }
         let mut hash: Option<String> = None;
         let mut attrs: Vec<(String, String)> = Vec::new();
         let mut after_quoted = false;
@@ -140,6 +145,14 @@ impl FromStr for Action {
                 rest = &tail[end..];
             }
             attrs.push((key.to_owned(), value));
+        }
+
+        if attrs.is_empty() {
+            return Err(if hash.is_some() {
+                ActionError::MissingValue
+            } else {
+                ActionError::NoAttributes
+            });
         }
 
         // The hash can also be written as an attribute.
@@ -227,6 +240,7 @@ mod tests {
             (r"set v=a\\b", r"a\\b"),
             (r#"set v=a"b"#, r#"a"b"#),
             ("set v=\"a \" \t'b'\"c\"", "a bc"),
+            (r#"set v="a""b""#, "ab"),
             ("set v=\"caf\u{e9} \\\u{e9}\"", "caf\u{e9} \\\u{e9}"),
         ] {
             assert_eq!(action(input).value("v"), Some(expected), "{input}");
@@ -256,7 +270,16 @@ mod tests {
         for (input, expected) in [
             ("", ActionError::NoAttributes),
             ("file", ActionError::NoAttributes),
+            ("file ", ActionError::NoAttributes),
             ("file abc", ActionError::MissingValue),
+            ("file abc ", ActionError::MissingValue),
+            (" ", ActionError::InvalidKind(String::new())),
+            (" file path=x", ActionError::InvalidKind(String::new())),
+            ("a=b path=x", ActionError::InvalidKind("a=b".to_owned())),
+            (
+                "fi\"le path=x",
+                ActionError::InvalidKind("fi\"le".to_owned()),
+            ),
             ("file path=", ActionError::MissingValue),
             ("file path= mode=1", ActionError::MissingValue),
             ("file =x", ActionError::MissingKey),
