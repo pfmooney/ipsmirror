@@ -119,6 +119,10 @@ or repo, with a dry-run mode. Files still used by another repo are kept.
 
 `ips-*` crates are generally useful; `ipsmirror-*` ones belong to this server.
 
+Kinds of tests that a crate does not have are disabled in its `Cargo.toml`
+(`test = false`, `doctest = false`). As `cargo test` silently skips those, enable
+them in the same change that adds the first such test.
+
 ## Milestones
 
 1. Documentation and workspace
