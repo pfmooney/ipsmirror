@@ -1,0 +1,79 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::str::Utf8Error;
+
+use ips_catalog::{CatalogError, SignatureError};
+use ips_types::ContentHash;
+
+use crate::RepoName;
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("cannot access {path}")]
+    Io { path: PathBuf, source: io::Error },
+    #[error("database error")]
+    Database(#[from] rusqlite::Error),
+    #[error("{0} is in use by another server")]
+    InUse(PathBuf),
+    #[error("{0} is neither empty nor a state directory")]
+    NotAStateDirectory(PathBuf),
+    #[error("unknown state directory layout {0:?}")]
+    UnknownLayout(String),
+    #[error("unknown database schema version {0}")]
+    UnknownSchema(i64),
+    #[error("unknown repository {0}")]
+    UnknownRepo(RepoName),
+    /// No stored manifest of the repository has a usable hash for the file.
+    #[error("nothing is known to verify {0} with")]
+    Unverifiable(ContentHash),
+    #[error("{0} lacks a publisher or version")]
+    IncompleteFmri(String),
+    /// The data offered is not acceptable, which is the fault of its source.
+    /// All other errors are local problems.
+    #[error(transparent)]
+    Rejected(#[from] Rejection),
+}
+
+/// Why downloaded data was not stored.
+#[derive(Debug, thiserror::Error)]
+pub enum Rejection {
+    #[error("content does not have the expected size and hashes")]
+    Mismatch,
+    #[error("manifest is not UTF-8")]
+    Encoding(#[from] Utf8Error),
+    #[error("invalid manifest")]
+    Manifest(#[from] ips_manifest::ParseError),
+    #[error("manifest belongs to another package")]
+    WrongPackage,
+    #[error(transparent)]
+    Catalog(#[from] CatalogError),
+    #[error("cannot verify {file}")]
+    Signature {
+        file: String,
+        source: SignatureError,
+    },
+    #[error("catalog part {0} is missing")]
+    MissingPart(String),
+    #[error("{0} is not listed in catalog.attrs")]
+    UnlistedFile(String),
+}
+
+/// Adds the path to an I/O error.
+pub(crate) trait AtPath<T> {
+    fn at(self, path: &Path) -> Result<T>;
+}
+
+impl<T> AtPath<T> for io::Result<T> {
+    fn at(self, path: &Path) -> Result<T> {
+        self.map_err(|source| Error::Io {
+            path: path.to_owned(),
+            source,
+        })
+    }
+}

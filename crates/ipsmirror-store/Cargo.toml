@@ -7,5 +7,20 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[lib]
+doctest = false
+
+[dependencies]
+flate2.workspace = true
+ips-catalog.workspace = true
+ips-manifest.workspace = true
+ips-types.workspace = true
+rusqlite.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true

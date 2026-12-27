@@ -1,0 +1,317 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::path::PathBuf;
+
+use ips_catalog::{CatalogFile, Package};
+use ips_types::{ContentHash, Fmri};
+
+use crate::claims::{Claims, Subject};
+use crate::db::ManifestRow;
+use crate::disk::crash_point;
+use crate::verify::{ATTRS, Requirement, check_catalog, check_manifest};
+use crate::{
+    Database, Disk, Document, Error, FileId, FileInfo, FileKey, FileWriter, RepoName, Result,
+};
+
+/// The state of the server: files on disk, and the database about them.
+///
+/// A file is in place before it gets a database row, and loses the row before
+/// it is removed. A crash can thus leave unknown files, but no row without its
+/// file. If a file is still found missing or damaged, its row is removed.
+///
+/// # Threads
+///
+/// This can be shared by threads. All calls block, on disk I/O or on other
+/// calls that change the same file or repository, so async code should use a
+/// thread for them. Nothing returned holds a lock.
+#[derive(Debug)]
+pub struct Store {
+    disk: Disk,
+    db: Database,
+    check_sha2: bool,
+    /// Whose files are being moved into place or removed, together with their
+    /// rows. Data is written and verified before that. Lookups only make a
+    /// claim if a file is not as expected.
+    claims: Claims,
+}
+
+impl Store {
+    /// Opens a state directory, creating it if necessary. This fails while it
+    /// is open elsewhere, as the database is then locked.
+    ///
+    /// With `check_sha2`, files must match all their known hashes. Without it,
+    /// SHA-2 hashes are ignored wherever there is also a SHA-1 hash.
+    pub fn open(root: impl Into<PathBuf>, check_sha2: bool) -> Result<Self> {
+        let disk = Disk::open(root.into())?;
+        let db = Database::open(&disk.database_path())?;
+        disk.set_up()?;
+        for (repo, number) in db.catalogs()? {
+            disk.remove_other_catalogs(&repo, number);
+        }
+        Ok(Self {
+            disk,
+            db,
+            check_sha2,
+            claims: Claims::default(),
+        })
+    }
+
+    /// For everything that only concerns the database.
+    pub fn db(&self) -> &Database {
+        &self.db
+    }
+
+    /// For listing files independently of the database.
+    pub fn disk(&self) -> &Disk {
+        &self.disk
+    }
+
+    /// Removes a repository with its catalog and manifests. Package contents
+    /// are kept, but may then be [unused](crate::FileFilter::unused).
+    pub fn remove_repo(&self, repo: &RepoName) -> Result<()> {
+        let _claim = self.claims.claim([Subject::Repo(repo.clone())]);
+        self.db.delete_repo(repo)?;
+        crash_point("rows deleted");
+        self.disk.remove_repo(repo);
+        Ok(())
+    }
+}
+
+/// Package contents
+impl Store {
+    /// Starts storing a file, which has to be as the stored manifests of the
+    /// repository describe it. If they disagree, any of them will do.
+    ///
+    /// Without a manifest that has a usable hash for it, this fails with
+    /// [`Error::Unverifiable`].
+    pub fn new_file(&self, repo: &RepoName, name: &ContentHash) -> Result<FileWriter> {
+        let requirements = self.requirements(repo, name)?;
+        if requirements.is_empty() {
+            return Err(Error::Unverifiable(name.clone()));
+        }
+        self.disk.new_file(name.clone(), requirements)
+    }
+
+    /// Verifies a completely written file, and makes it available.
+    ///
+    /// If other bytes are already stored under the name, which repositories
+    /// can disagree about, both are kept.
+    pub fn commit_file(&self, writer: FileWriter) -> Result<()> {
+        let new = writer.finish()?;
+        crash_point("file synced");
+
+        let _claim = self.claims.claim([Subject::File(new.name.clone())]);
+        let mut others = self.db.files_named(&new.name)?;
+        if let Some(index) = others.iter().position(|other| other.file == new.file) {
+            let same = others.swap_remove(index);
+            if self.disk.open_file(&same.key, new.file.size)?.is_some() {
+                return match &new.content {
+                    Some(content) => self.db.set_content(same.id, content),
+                    None => Ok(()),
+                };
+            }
+            self.delete_files(&[same.id])?;
+        }
+
+        let is_taken = others.iter().any(|other| other.key.variant.is_none());
+        let key = FileKey {
+            name: new.name,
+            variant: new.file.digests.sha256.clone().filter(|_| is_taken),
+        };
+        self.disk.place_file(new.temp, &key)?;
+        crash_point("file in place");
+        self.db
+            .insert_file(&key, &new.file, new.content.as_ref())
+            .inspect_err(|_| self.disk.remove_file(&key))
+    }
+
+    /// Opens a file that is as the stored manifests of the repository describe
+    /// it. If they disagree, the latest package is preferred.
+    ///
+    /// The file stays readable if it is removed from the store meanwhile.
+    pub fn find_file(&self, repo: &RepoName, name: &ContentHash) -> Result<Option<File>> {
+        let stored = self.db.files_named(name)?;
+        for requirement in self.requirements(repo, name)? {
+            for row in &stored {
+                if !requirement.accepts(&row.file, row.content.as_ref()) {
+                    continue;
+                }
+                crash_point("file row found");
+                if let Some(file) = self.disk.open_file(&row.key, row.file.size)? {
+                    // If the row is gone, this may be another file already.
+                    if self.db.file_accessed(row.id) {
+                        return Ok(Some(file));
+                    }
+                } else {
+                    tracing::warn!(%name, "stored file is gone or damaged");
+                    let _claim = self.claims.claim([Subject::File(name.clone())]);
+                    self.delete_files(&[row.id])?;
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Removes files. Those that no longer exist are ignored.
+    pub fn remove_files(&self, files: &[FileInfo]) -> Result<()> {
+        // In batches, so that others do not have to wait for too long.
+        for files in files.chunks(1000) {
+            let names = files.iter().map(|file| file.key.name.clone());
+            let _claim = self.claims.claim(names.map(Subject::File));
+            let ids: Vec<_> = files.iter().map(|file| file.id).collect();
+            self.delete_files(&ids)?;
+        }
+        Ok(())
+    }
+
+    /// Deletes rows, and the files of those that existed. As IDs are not
+    /// reused, this cannot affect files that were stored later.
+    ///
+    /// The names must be claimed.
+    fn delete_files(&self, ids: &[FileId]) -> Result<()> {
+        let keys = self.db.delete_files(ids)?;
+        crash_point("rows deleted");
+        for key in keys {
+            self.disk.remove_file(&key);
+            crash_point("unlinked");
+        }
+        Ok(())
+    }
+
+    /// What a file can be verified with.
+    fn requirements(&self, repo: &RepoName, name: &ContentHash) -> Result<Vec<Requirement>> {
+        let mut requirements = self.db.requirements(repo, name)?;
+        requirements.retain(Requirement::is_verifiable);
+        if !self.check_sha2 {
+            requirements
+                .iter_mut()
+                .for_each(Requirement::drop_extra_sha2);
+        }
+        Ok(requirements)
+    }
+}
+
+/// Manifests
+impl Store {
+    /// Verifies and stores a manifest, replacing an older one of the package.
+    ///
+    /// It must have the digest listed in the catalog. If there is none, the
+    /// manifest itself must name the package.
+    pub fn put_manifest(
+        &self,
+        repo: &RepoName,
+        package: &Package,
+        document: Document,
+    ) -> Result<()> {
+        let fmri = &package.fmri;
+        if fmri.publisher().is_none() || fmri.version().is_none() {
+            return Err(Error::IncompleteFmri(fmri.to_string()));
+        }
+        let (manifest, sha1) = check_manifest(package, document.content)?;
+        let temp = self.disk.write_manifest(&document)?;
+        crash_point("manifest synced");
+
+        let _claim = self.claims.claim([Subject::Repo(repo.clone())]);
+        // Both would have the same path, so the old one must go first.
+        self.db.delete_package(repo, fmri)?;
+        crash_point("old manifest row deleted");
+        self.disk.place_manifest(temp, repo, fmri)?;
+        crash_point("manifest in place");
+        self.db
+            .insert_package(repo, fmri, &manifest, &sha1, document.content.len())
+            .inspect_err(|_| self.disk.remove_manifest(repo, fmri))
+    }
+
+    /// Opens the manifest of a package. The FMRI needs a version, but not a
+    /// publisher.
+    ///
+    /// A manifest that differs from the one in the current catalog is not
+    /// returned, as clients would reject it.
+    pub fn find_manifest(&self, repo: &RepoName, fmri: &Fmri) -> Result<Option<File>> {
+        let Some(row) = self.db.manifest(repo, fmri)? else {
+            return Ok(None);
+        };
+        let file = self.disk.open_manifest(repo, &row.fmri, row.size)?;
+        // If the row is gone, this may be another manifest already.
+        let is_same = |current: ManifestRow| current.id == row.id;
+        if file.is_some() && self.db.manifest(repo, fmri)?.is_some_and(is_same) {
+            return Ok(file);
+        }
+
+        // Either the manifest was just replaced, or it is damaged.
+        let _claim = self.claims.claim([Subject::Repo(repo.clone())]);
+        let Some(row) = self.db.manifest(repo, fmri)? else {
+            return Ok(None);
+        };
+        let file = self.disk.open_manifest(repo, &row.fmri, row.size)?;
+        if file.is_none() {
+            tracing::warn!(%repo, fmri = %row.fmri, "stored manifest is missing or damaged");
+            self.db.delete_package(repo, &row.fmri)?;
+            self.disk.remove_manifest(repo, &row.fmri);
+        }
+        Ok(file)
+    }
+}
+
+/// Catalogs
+impl Store {
+    /// Opens a file of the current catalog: `catalog.attrs`, a part, or an
+    /// update log. It stays readable if the catalog is replaced meanwhile.
+    pub fn find_catalog_file(&self, repo: &RepoName, name: &str) -> Result<Option<File>> {
+        let Some((number, size)) = self.db.catalog_file(repo, name)? else {
+            return Ok(None);
+        };
+        let file = self.disk.open_catalog_file(repo, number, name, size)?;
+        if file.is_some() {
+            return Ok(file);
+        }
+
+        // Either the catalog was just replaced, or it is damaged.
+        let _claim = self.claims.claim([Subject::Repo(repo.clone())]);
+        let Some((number, size)) = self.db.catalog_file(repo, name)? else {
+            return Ok(None);
+        };
+        let file = self.disk.open_catalog_file(repo, number, name, size)?;
+        if file.is_none() {
+            tracing::warn!(%repo, name, "stored catalog is damaged");
+            self.db.clear_catalog(repo)?;
+            self.disk.remove_catalog(repo, number);
+        }
+        Ok(file)
+    }
+
+    /// Verifies a new catalog, and replaces the current one with it.
+    ///
+    /// `files` must include all parts listed in `catalog.attrs`. Update logs
+    /// can be left out, and are then not available to clients.
+    pub fn put_catalog<'a>(
+        &self,
+        repo: &RepoName,
+        attrs: Document<'a>,
+        files: impl IntoIterator<Item = (CatalogFile, Document<'a>)>,
+    ) -> Result<()> {
+        let files: BTreeMap<_, _> = files.into_iter().collect();
+        let packages = check_catalog(&attrs, &files)?;
+        let mut documents: BTreeMap<_, _> = files
+            .iter()
+            .map(|(name, document)| (name.as_str(), document))
+            .collect();
+        documents.insert(ATTRS, &attrs);
+        let temp = self.disk.write_catalog(&documents)?;
+
+        let _claim = self.claims.claim([Subject::Repo(repo.clone())]);
+        self.db.check_repo(repo)?;
+        let number = self.disk.place_catalog(temp, repo)?;
+        crash_point("catalog in place");
+        self.db
+            .replace_catalog(repo, number, &documents, &packages)
+            .inspect_err(|_| self.disk.remove_catalog(repo, number))?;
+        crash_point("catalog switched");
+        self.disk.remove_other_catalogs(repo, number);
+        Ok(())
+    }
+}

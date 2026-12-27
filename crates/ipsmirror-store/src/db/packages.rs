@@ -1,0 +1,260 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+use ips_catalog::Package;
+use ips_manifest::{Manifest, Payload, PayloadError};
+use ips_types::{ContentHash, Digest, Fmri, HashAlgorithm};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, named_params, params};
+
+use super::files::digests;
+use super::{Database, conversion_error, fmri, parsed_option, repo_id};
+use crate::verify::{Digests, Expected, Requirement};
+use crate::{Error, RepoName, Result};
+
+pub(crate) struct ManifestRow {
+    /// Changes when the manifest is replaced.
+    pub id: i64,
+    /// Always has a publisher.
+    pub fmri: Fmri,
+    pub size: u64,
+}
+
+impl Database {
+    /// Looks up a package in the current catalog. The FMRI needs a version,
+    /// but not a publisher.
+    pub fn catalog_package(&self, repo: &RepoName, fmri: &Fmri) -> Result<Option<Package>> {
+        let conn = self.lock();
+        let package = conn
+            .prepare_cached(
+                "SELECT * FROM catalog_package WHERE repo_id = ?1 AND stem = ?2 AND version = ?3
+                    AND publisher = ifnull(?4, publisher)",
+            )?
+            .query_row(lookup_params(&conn, repo, fmri)?, package)
+            .optional()?;
+        Ok(package)
+    }
+
+    /// Packages of the current catalog without a manifest, or with one that
+    /// differs from what the catalog says.
+    pub fn missing_manifests(&self, repo: &RepoName) -> Result<Vec<Package>> {
+        let conn = self.lock();
+        let mut query = conn.prepare_cached(
+            "SELECT c.* FROM catalog_package c
+            LEFT JOIN package p USING (repo_id, stem, version, publisher)
+            WHERE c.repo_id = ?
+                AND (p.id IS NULL OR p.manifest_sha1 <> ifnull(c.manifest_sha1, p.manifest_sha1))",
+        )?;
+        let packages = query.query_map([repo_id(&conn, repo)?], package)?;
+        Ok(packages.collect::<Result<_, _>>()?)
+    }
+
+    /// What the stored manifests of a repository say about a file, those of
+    /// the latest packages first. There is only one entry unless they differ.
+    pub(crate) fn requirements(
+        &self,
+        repo: &RepoName,
+        name: &ContentHash,
+    ) -> Result<Vec<Requirement>> {
+        let conn = self.lock();
+        let mut query = conn.prepare_cached(
+            "SELECT payload.* FROM payload
+            JOIN package_payload ON payload_id = payload.id
+            JOIN package ON package.id = package_id
+            WHERE payload.name = ? AND repo_id = ?
+            GROUP BY payload.id ORDER BY max(published) DESC",
+        )?;
+        let rows = query.query_map(params![name.as_str(), repo_id(&conn, repo)?], |row| {
+            Ok(Requirement {
+                file: Expected {
+                    size: row.get("compressed_size")?,
+                    digests: digests(row, "")?,
+                },
+                content: Expected {
+                    size: row.get("size")?,
+                    digests: digests(row, "content_")?,
+                },
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Finds a stored manifest that does not contradict the current catalog.
+    pub(crate) fn manifest(&self, repo: &RepoName, fmri: &Fmri) -> Result<Option<ManifestRow>> {
+        let conn = self.lock();
+        let row = conn
+            .prepare_cached(
+                "SELECT p.* FROM package p
+                LEFT JOIN catalog_package c USING (repo_id, stem, version, publisher)
+                WHERE p.repo_id = ?1 AND p.stem = ?2 AND p.version = ?3
+                    AND p.publisher = ifnull(?4, p.publisher)
+                    AND p.manifest_sha1 = ifnull(c.manifest_sha1, p.manifest_sha1)",
+            )?
+            .query_row(lookup_params(&conn, repo, fmri)?, |row| {
+                Ok(ManifestRow {
+                    id: row.get("id")?,
+                    fmri: super::fmri(row)?,
+                    size: row.get("manifest_size")?,
+                })
+            })
+            .optional()?;
+        Ok(row)
+    }
+
+    pub(crate) fn insert_package(
+        &self,
+        repo: &RepoName,
+        fmri: &Fmri,
+        manifest: &Manifest,
+        sha1: &ContentHash,
+        size: usize,
+    ) -> Result<()> {
+        let version = fmri.version();
+        let published = version.and_then(|version| version.timestamp());
+        self.transaction(|tx| {
+            // Changes a time like 20260131T235959Z to a format that SQLite
+            // understands.
+            tx.prepare_cached(
+                "INSERT INTO package (repo_id, stem, version, publisher, published,
+                    manifest_size, manifest_sha1)
+                VALUES (:repo_id, :stem, :version, :publisher,
+                    unixepoch(format('%s-%s-%s %s:%s:%s',
+                        substr(:published, 1, 4), substr(:published, 5, 2),
+                        substr(:published, 7, 2), substr(:published, 10, 2),
+                        substr(:published, 12, 2), substr(:published, 14, 2))),
+                    :size, :sha1)",
+            )?
+            .execute(named_params! {
+                ":repo_id": repo_id(tx, repo)?,
+                ":stem": fmri.stem(),
+                ":version": version.map(ToString::to_string),
+                ":publisher": fmri.publisher(),
+                ":published": published.map(|time| time.to_string()),
+                ":size": size,
+                ":sha1": sha1.as_str(),
+            })?;
+            insert_payloads(tx, tx.last_insert_rowid(), manifest.payloads())
+        })
+    }
+
+    /// Deletes a package if it exists.
+    pub(crate) fn delete_package(&self, repo: &RepoName, fmri: &Fmri) -> Result<()> {
+        self.durable_transaction(|tx| {
+            tx.prepare_cached(
+                "DELETE FROM package WHERE repo_id = ? AND stem = ? AND version = ?
+                    AND publisher = ?",
+            )?
+            .execute(lookup_params(tx, repo, fmri)?)?;
+            Ok(())
+        })
+    }
+}
+
+/// Reads a row of `catalog_package`.
+fn package(row: &Row) -> rusqlite::Result<Package> {
+    let sha1 = parsed_option(row, "manifest_sha1")?;
+    let digest = sha1.map(|sha1| Digest::new(HashAlgorithm::Sha1, sha1));
+    Ok(Package {
+        fmri: fmri(row)?,
+        manifest_digest: digest.transpose().map_err(conversion_error)?,
+    })
+}
+
+/// Repository, stem, version and publisher.
+fn lookup_params<'a>(
+    conn: &Connection,
+    repo: &RepoName,
+    fmri: &'a Fmri,
+) -> Result<(i64, &'a str, String, Option<&'a str>)> {
+    let version = fmri
+        .version()
+        .ok_or_else(|| Error::IncompleteFmri(fmri.to_string()))?;
+    let repo_id = repo_id(conn, repo)?;
+    Ok((repo_id, fmri.stem(), version.to_string(), fmri.publisher()))
+}
+
+const FIND_PAYLOAD: &str = "SELECT id FROM payload
+    WHERE name = ? AND size IS ? AND compressed_size IS ?
+        AND sha1 IS ? AND sha256 IS ? AND sha512t_256 IS ?
+        AND content_sha1 IS ? AND content_sha256 IS ? AND content_sha512t_256 IS ?";
+
+/// Stores file references. Invalid ones are left out: these files cannot be
+/// fetched, but the manifest is still useful.
+fn insert_payloads(
+    tx: &Transaction,
+    package_id: i64,
+    payloads: impl Iterator<Item = Result<Payload, PayloadError>>,
+) -> Result<()> {
+    let mut select = tx.prepare_cached(FIND_PAYLOAD)?;
+    let mut insert = tx.prepare_cached(
+        "INSERT INTO payload (name, size, compressed_size, sha1, sha256, sha512t_256,
+            content_sha1, content_sha256, content_sha512t_256)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )?;
+    let mut link = tx.prepare_cached("INSERT OR IGNORE INTO package_payload VALUES (?, ?)")?;
+
+    for payload in payloads {
+        let payload = match payload {
+            Ok(payload) => payload,
+            Err(error) => {
+                tracing::warn!(
+                    error = &error as &dyn std::error::Error,
+                    "ignoring invalid file reference in manifest"
+                );
+                continue;
+            }
+        };
+        let digests = Digests::new(&payload.compressed).zip(Digests::new(&payload.uncompressed));
+        let is_storable = |size: u64| i64::try_from(size).is_ok();
+        let sizes_fit =
+            payload.size.is_none_or(is_storable) && payload.compressed_size.is_none_or(is_storable);
+        let Some((file, content)) = digests.filter(|_| sizes_fit) else {
+            tracing::warn!(name = %payload.name, "ignoring contradictory file reference");
+            continue;
+        };
+        let [sha1, sha256, sha512t_256] = file.as_strs();
+        let [content_sha1, content_sha256, content_sha512t_256] = content.as_strs();
+        let values = params![
+            payload.name.as_str(),
+            payload.size,
+            payload.compressed_size,
+            sha1,
+            sha256,
+            sha512t_256,
+            content_sha1,
+            content_sha256,
+            content_sha512t_256,
+        ];
+        let id = match select.query_row(values, |row| row.get(0)).optional()? {
+            Some(id) => id,
+            None => insert.insert(values)?,
+        };
+        link.execute([package_id, id])?;
+    }
+    Ok(())
+}
+
+pub(super) fn delete_unused_payloads(tx: &Transaction) -> Result<()> {
+    tx.execute(
+        "DELETE FROM payload WHERE id NOT IN (SELECT payload_id FROM package_payload)",
+        [],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Otherwise, many files with the same name would take quadratic time.
+    #[test]
+    fn payloads_are_found_by_all_columns() {
+        let db = Database::open(":memory:".as_ref()).unwrap();
+        let sql = format!("EXPLAIN QUERY PLAN {FIND_PAYLOAD}");
+        let plan: String = db
+            .lock()
+            .query_row(&sql, [None::<i64>; 9], |row| row.get("detail"))
+            .unwrap();
+        assert!(plan.contains("content_sha512t_256=?"), "{plan}");
+    }
+}
