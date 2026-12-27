@@ -27,11 +27,13 @@ metadata operations reach it instead of the upstream repository.
   an upstream check if the configured cooldown has expired. The request waits
   for the result up to a timeout, then falls back to the last good catalog.
   Simultaneous requests share one check. An admin operation can force one.
+  The cooldown also starts when a check fails. With a timeout of 0, the last good
+  catalog is always served at once, and the check runs in the background.
 - **Catalog commit**: download to a temporary location, verify every part, then
   switch to the new snapshot in one step. Catalogs are signed, so they are
   served byte-for-byte.
-- The upstream `Last-Modified` of metadata is stored and passed on, as clients
-  use it for conditional requests.
+- The upstream `Last-Modified` of metadata is kept as the modification time of
+  the stored file and passed on, as clients use it for conditional requests.
 - **Manifests** are fetched eagerly in the background after a catalog change,
   with bounded concurrency. One requested by a client jumps the queue. They are
   stored on disk and parsed into SQLite.
@@ -49,6 +51,8 @@ metadata operations reach it instead of the upstream repository.
   as clients reject anything else; otherwise the source counts as having failed.
   Without compressed hashes, the uncompressed ones are checked, against the file
   as received or after decompressing it.
+- Only files that appear in a stored manifest of the repo are fetched or served.
+  A request for any other gets a 404, without contacting a source.
 - All hashes a manifest lists for those bytes are checked, SHA-2 as well as
   SHA-1. A server-wide setting, on by default, controls the SHA-2 checks. When
   off, they are skipped wherever a SHA-1 hash covers the same bytes.
@@ -56,12 +60,16 @@ metadata operations reach it instead of the upstream repository.
   files are removed at startup.
 - Files are named by the hash of their *uncompressed* content, but clients
   verify the hash of the *compressed* bytes. Two repos could thus need different
-  bytes under one name. This is detected, and a separate variant is kept.
+  bytes under one name. This is detected, and a separate variant is kept, as
+  `<name>.<SHA-256 of the stored bytes>`.
+- A file whose name is not a SHA-1 hash, and for which no other hash is known,
+  cannot be verified and is refused.
 
 ## Disk and database consistency
 
 - Exclusion is done in the application, with mutexes and the database. File
-  locks such as `flock` are not used.
+  locks such as `flock` are not used. The database is opened in exclusive mode,
+  which also keeps a second server out of the state directory.
 - A mutex protects the data inside it; there is no `Mutex<()>`. Work that has to
   exclude other work on the same file or repo is tracked as explicit state, with
   a condition variable to wait on. Unrelated work does not wait, and waiting can
@@ -76,10 +84,16 @@ metadata operations reach it instead of the upstream repository.
 
 ## Fetch engine
 
-Tracks latency, throughput and errors per source. Picks the best mirror, retries
-on others, then falls back to the main source. Duplicate requests are combined,
-and content is streamed to the client while it is stored.
+Tracks latency, throughput and errors per source. Package files come from the
+source that is expected to deliver them first, the main source and mirrors alike,
+and others are tried if it fails. The expected time is the latency plus the time
+to transfer a file of that size, so latency decides for small files, and
+throughput for large ones. Duplicate requests are combined, and content is
+streamed to the client while it is stored.
 
+- There is no minimum speed. A source that turns out to be slow is avoided for new
+  requests as long as there is a faster one, but still used if it is the only one.
+  Only a transfer that receives nothing at all for a while is given up.
 - The number of parallel requests is configurable, both per source and in total.
   Requests that clients wait for go ahead of background fetches.
 - Requests to a source share connections: multiplexed over HTTP/2 where the
@@ -87,13 +101,39 @@ and content is streamed to the client while it is stored.
   HTTP/1.1 pipelining is not used. The HTTP library does not support it, and one
   slow response would hold up all those behind it.
 
+## Unreachable sources
+
+Clients wait very long for a repository that does not respond, so this server
+must not pass such delays on.
+
+- Everything in the local state is served without contacting a source, also after
+  a restart. This includes information about publishers.
+- A request that needs an unreachable source fails quickly, with status 503, which
+  clients do not retry.
+- The cost of finding out that a source is down is paid once. From then on no
+  client request waits for it: the last good catalog is served at once, and files
+  come from other sources or fail immediately. A background task probes the source
+  regularly until it answers again.
+- With the `offline` setting, no source is contacted at all.
+
+The catalog still lists all packages, as it cannot be changed. Installing one
+whose files are not stored fails while it is being downloaded.
+
 ## Admin interface
 
 Operations are plain typed request/response functions, exposed as JSON over HTTP
 on a Unix socket and driven by subcommands of the `ipsmirror` binary.
 Authenticated REST could be added later with another listener and an auth layer.
-Pruning is manual: by name, age (last access, download, or publish date), size
-or repo, with a dry-run mode. Files still used by another repo are kept.
+
+Repos, with the URLs of their main source and mirrors, are kept in the database
+and managed with admin commands (add, change, remove, list), which take effect
+without a restart. The configuration file only has settings of the server itself,
+such as its listen address, state directory, limits and timeouts.
+
+Pruning is manual, and removes package files to free up space. They are selected
+by package name, age (last access, download, or publish date), size or repo, with
+a dry-run mode. Files also used by packages outside the selection are kept.
+Manifests are not pruned, as those in the catalog would be fetched again.
 
 ## Technology
 
@@ -130,7 +170,7 @@ them in the same change that adds the first such test.
 3. Store: schema, atomic commits, crash tests, listing of files and rows
 4. Fetch engine, tested against slow, failing and corrupt sources
 5. Server endpoints
-6. Admin operations: status, refresh, prune
+6. Admin operations: managing repos, status, refresh, prune
 7. End-to-end run, then a check with a real `pkg` client on illumos
 
 ## Later
@@ -139,7 +179,9 @@ them in the same change that adds the first such test.
   missing files, and size mismatches, with an option to rehash contents.
   Reports by default; a repair mode adopts valid orphans, removes bad ones, and
   clears stale rows.
+- Removing the manifests of packages that are no longer in a repo's catalog
 - Local search
+- Fetching chosen packages completely in advance, for use while offline
 - Read-ahead of a package's files when one of them is requested
 - Automatic pruning policies
 - Authenticated REST admin
