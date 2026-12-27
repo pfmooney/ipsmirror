@@ -329,7 +329,9 @@ async fn everything_is_fetched_once_and_kept() {
         ("publisher/0/".to_owned(), publisher.body),
     ];
     for (path, content) in &expected {
-        assert_eq!(server.get(path).await.body, *content, "{path}");
+        let reply = server.get(path).await;
+        assert_eq!(reply.body, *content, "{path}");
+        assert_eq!(reply.header("cache-control"), Some(CACHE_CONTROL));
     }
     until(|| server.missing_manifests().is_empty()).await;
     let reply = server.get(ATTRS).await;
@@ -634,6 +636,99 @@ async fn catalog_checks() {
     assert_eq!(conditional()[4..], [true, true, false, false]);
 }
 
+/// There is no cooldown for its replacement.
+#[tokio::test]
+async fn damaged_catalog() {
+    let site = Site::new(&["a"], &[]);
+    let main = site.start_paused().await;
+    let (state, server) = start("", None, &main.url, &[]).await;
+    // Two files and a manifest.
+    main.reply(3);
+    assert_eq!(server.try_get(ATTRS).await.status, 200);
+    until(|| server.missing_manifests().is_empty()).await;
+
+    fs::remove_dir_all(state.path().join("repos/omnios%2F151060%2Fcore/catalog")).unwrap();
+    // All of these find the old check before any can replace it.
+    let live = server.mirror.live(&REPO.parse().unwrap()).unwrap();
+    let mut refreshes = JoinSet::new();
+    for _ in 0..10 {
+        let live = live.clone();
+        refreshes.spawn(async move { live.refresh_if_due().await });
+    }
+    let mut clients = Vec::new();
+    for path in [ATTRS, "catalog/1/catalog.base.C"] {
+        clients.push(server.spawn_get(path).await);
+    }
+    until(|| requests(&main).len() == 4).await;
+    settle().await;
+    main.reply(2);
+    for client in clients {
+        assert_eq!(promptly(client).await.unwrap().status, 200);
+    }
+    for result in promptly(refreshes.join_all()).await {
+        result.unwrap();
+    }
+    assert_eq!(requests(&main).len(), 5);
+    let requests = main.requests();
+    assert!(!requests.iter().any(|head| head.contains("if-modified")));
+}
+
+/// The source has the same package from two publishers.
+#[tokio::test]
+async fn one_publisher_per_repo() {
+    let manifest = |publisher: &str| {
+        let fmri = format!("pkg://{publisher}/a@1,5.11:20260101T000000Z");
+        format!("set name=pkg.fmri value={fmri}\n").into_bytes()
+    };
+    let base = move |publishers: &[&str]| {
+        let packages = publishers.iter().map(|publisher| {
+            let hash = sha1(&manifest(publisher));
+            let version = json!({"version": "1,5.11:20260101T000000Z", "signature-sha-1": hash});
+            (publisher.to_string(), json!({"a": [version]}))
+        });
+        sign(packages.collect::<Map<_, _>>().into())
+    };
+    let main = FakeServer::start(move |path| {
+        let path = path.strip_prefix("/repo/").unwrap();
+        let (publishers, path) = match path.split_once('/').unwrap() {
+            ("one", path) => (&["one"][..], path),
+            ("two", path) => (&["two"][..], path),
+            _ => (&["one", "two"][..], path),
+        };
+        Reply::ok(match path {
+            ATTRS => attrs(&base(publishers)),
+            "catalog/1/catalog.base.C" => base(publishers),
+            _ => manifest(publishers[0]),
+        })
+    })
+    .await;
+    let (_state, server) = start("", None, &main.url, &[]).await;
+    assert_eq!(server.try_get(ATTRS).await.status, 503);
+    let error = server.last_error().unwrap();
+    assert!(error.contains("http://host/repo/one"), "{error}");
+
+    let path = manifest_path("a");
+    for (publisher, other) in [("one", "two"), ("two", "one")] {
+        server.set_sources(&format!("{}/{publisher}", main.url));
+        // The first request waits for the new catalog.
+        let expected = Outcome::complete(&attrs(&base(&[publisher])));
+        let prefixed = format!("{publisher}/{ATTRS}");
+        assert_eq!(server.try_get(&prefixed).await, expected);
+        let expected = Outcome::complete(&manifest(publisher));
+        for path in [&path, &format!("{publisher}/{path}")] {
+            assert_eq!(server.try_get(path).await, expected);
+        }
+        for path in [ATTRS, &path, "search/1/x"] {
+            let path = format!("{other}/{path}");
+            assert_eq!(server.try_get(&path).await.status, 404, "{path}");
+        }
+    }
+    // The catalog of another repository is kept if this one becomes ambiguous.
+    server.set_sources(&main.url);
+    let expected = Outcome::complete(&attrs(&base(&["two"])));
+    assert_eq!(server.try_get(ATTRS).await, expected);
+}
+
 #[tokio::test]
 async fn slow_check() {
     let old = Site::new(&["a"], &[]);
@@ -798,6 +893,9 @@ async fn forced_refresh() {
     refresh().await.unwrap().unwrap();
     let count = requests(&main).iter().filter(|path| *path == ATTRS).count();
     assert_eq!(count, 2);
+    // A source that reuses a date could claim that nothing has changed.
+    let requests = main.requests();
+    assert!(!requests.iter().any(|head| head.contains("if-modified")));
 
     until(|| server.missing_manifests().is_empty()).await;
     let down = Unreachable::new();
@@ -1009,6 +1107,56 @@ async fn manifests_are_fetched_once() {
     until(|| server.missing_manifests().is_empty()).await;
     let unique: BTreeSet<_> = requests(&main).into_iter().collect();
     assert_eq!((unique.len(), requests(&main).len()), (20, 20));
+}
+
+#[tokio::test]
+async fn client_benefits_from_background_fetch() {
+    let site = Site::new(&["a"], &[]);
+    let is_first = AtomicBool::new(true);
+    let main = {
+        let site = site.clone();
+        FakeServer::start_paused(move |path| match is_first.swap(false, Ordering::Relaxed) {
+            true => site.reply(path),
+            false => Reply::status(404),
+        })
+        .await
+    };
+    let (_state, server) = start("", None, &main.url, &[]).await;
+    put_catalog(
+        server.store(),
+        &REPO.parse().unwrap(),
+        &site.base(),
+        MODIFIED_SECONDS,
+    );
+    server.set_sources(&main.url);
+    until(|| requests(&main).len() == 1).await;
+    let client = server.spawn_get(&manifest_path("a")).await;
+    until(|| requests(&main).len() == 2).await;
+    main.reply(1);
+    until(|| server.missing_manifests().is_empty()).await;
+    main.reply(1);
+    let expected = Outcome::complete(&site.manifest("a"));
+    assert_eq!(client.await.unwrap(), expected);
+}
+
+#[tokio::test]
+async fn queued_downloads_do_not_open_files() {
+    let files: [&[u8]; 4] = [b"1", b"2", b"3", b"4"];
+    let site = Site::new(&["a"], &files);
+    let main = site.start_paused().await;
+    let settings = "max_requests_per_source = 1";
+    let (state, server) = start(settings, Some(&site), &main.url, &[]).await;
+    let mut clients = Vec::new();
+    for file in files {
+        clients.push(server.spawn_get(&file_path(file)).await);
+    }
+    until(|| requests(&main).len() == 1).await;
+    settle().await;
+    assert!(temporary_files(&state).is_empty());
+    main.reply(4);
+    for (client, file) in clients.into_iter().zip(files) {
+        assert_eq!(client.await.unwrap(), Outcome::complete(file));
+    }
 }
 
 #[tokio::test]

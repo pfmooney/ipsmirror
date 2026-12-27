@@ -166,7 +166,11 @@ async fn fetch_manifests(repo: Weak<LiveRepo>, mut checks: watch::Receiver<()>) 
             return;
         };
         // In its own task, so that a panic does not end this one.
-        let _ = tokio::spawn(async move { repo.fetch_missing_manifests().await }).await;
+        let name = repo.repo.name().clone();
+        let fetch = tokio::spawn(async move { repo.fetch_missing_manifests().await });
+        if let Err(error) = fetch.await {
+            tracing::error!(repo = %name, %error, "bug while fetching manifests");
+        }
         if checks.changed().await.is_err() {
             return;
         }
@@ -345,13 +349,25 @@ impl LiveRepo {
     ///
     /// The time counts from the start of the check, so that a source that does
     /// not respond delays clients only once.
-    pub async fn refresh_if_due(self: &Arc<Self>) {
+    pub async fn refresh_if_due(self: &Arc<Self>) -> Result<(), StoreError> {
         if self.is_main_down() {
-            return;
+            return Ok(());
         }
-        let mut check = self.check_catalog(false);
-        let deadline = check.started + Duration::from_secs(self.config.refresh_timeout);
-        let _ = timeout_at(deadline, check.outcome.wait_for(Option::is_some)).await;
+        let check = self.check_catalog(false);
+        if self.wait_for(check.clone()).await && !self.blocking(Self::has_catalog).await? {
+            // It was damaged since, and only another check can replace it.
+            let is_same = |last: &mut Check| last.outcome.same_channel(&check.outcome);
+            lock(&self.last_check).take_if(is_same);
+            self.wait_for(self.check_catalog(false)).await;
+        }
+        Ok(())
+    }
+
+    /// Returns whether the check was successful, as far as that is known in time.
+    async fn wait_for(&self, mut check: Check) -> bool {
+        let deadline = check.started + Duration::from_secs(self.config.refresh_timeout.into());
+        let outcome = timeout_at(deadline, check.outcome.wait_for(Option::is_some)).await;
+        matches!(outcome, Ok(Ok(outcome)) if matches!(*outcome, Some(Ok(_))))
     }
 
     fn is_main_down(&self) -> bool {
@@ -359,20 +375,21 @@ impl LiveRepo {
     }
 
     /// Returns the check that is in progress, or a new one. Unless forced, the
-    /// last one also counts until the cooldown is over. There is no cooldown
-    /// after a failure without a stored catalog.
+    /// last one also counts until the cooldown is over, and the new one only
+    /// asks for changes. There is no cooldown after a failure without a stored
+    /// catalog.
     fn check_catalog(self: &Arc<Self>, force: bool) -> Check {
         let mut last_check = lock(&self.last_check);
         let mut since = None;
         if let Some(last) = &*last_check {
             let is_running = last.outcome.has_changed().is_ok();
-            let cooldown = Duration::from_secs(self.config.refresh_cooldown);
+            let cooldown = Duration::from_secs(self.config.refresh_cooldown.into());
             if is_running || !force && last.started.elapsed() < cooldown {
                 return last.clone();
             }
             // Without a former success, these sources may never have had the
             // stored catalog. The time would then mean nothing to them.
-            if let Some(Ok(last_modified)) = &*last.outcome.borrow() {
+            if !force && let Some(Ok(last_modified)) = &*last.outcome.borrow() {
                 since = *last_modified;
             }
         }
@@ -520,17 +537,33 @@ impl LiveRepo {
         }
     }
 
-    /// Does nothing if the manifest was stored meanwhile.
+    /// Clients and the background task may both fetch the same manifest. It is
+    /// enough if one of them succeeds.
     async fn fetch_manifest(
         self: &Arc<Self>,
         package: &Package,
         priority: Priority,
     ) -> anyhow::Result<()> {
-        let fmri = package.fmri.clone();
-        let stored = self.blocking(move |live| live.store.find_manifest(live.repo.name(), &fmri));
-        if stored.await?.is_some() {
+        if self.has_manifest(package).await? {
             return Ok(());
         }
+        match self.request_manifest(package, priority).await {
+            Err(_) if self.has_manifest(package).await? => Ok(()),
+            result => result,
+        }
+    }
+
+    async fn has_manifest(self: &Arc<Self>, package: &Package) -> Result<bool, StoreError> {
+        let fmri = package.fmri.clone();
+        let find = move |live: &Self| live.store.find_manifest(live.repo.name(), &fmri);
+        Ok(self.blocking(find).await?.is_some())
+    }
+
+    async fn request_manifest(
+        self: &Arc<Self>,
+        package: &Package,
+        priority: Priority,
+    ) -> anyhow::Result<()> {
         let request = Request::Manifest(package.fmri.clone());
         let mut fetch = self.request(request, priority, Size::AtMost(MAX_MANIFEST))?;
         let response = fetch.next_response().await?;
@@ -578,7 +611,8 @@ async fn read(response: &mut Response) -> Result<Vec<u8>, FetchError> {
     Ok(content)
 }
 
-/// Runs a function on a thread for blocking calls. It is not cancelled.
+/// Runs a function on a thread for blocking calls. It is not cancelled. If it
+/// panics, so does the caller, which ends one task or connection.
 pub async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     spawn_blocking(f).await.expect("blocking call panicked")
 }

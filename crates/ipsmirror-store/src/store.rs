@@ -351,10 +351,16 @@ impl Store {
     }
 
     /// Replaces the current catalog with a new one, to which all files must
-    /// have been added.
+    /// have been added. All packages must have the same publisher.
     pub fn put_catalog(&self, repo: &Repo, catalog: NewCatalog) -> Result<()> {
         if let Some(name) = catalog.missing().next() {
             return Err(Rejection::MissingFile(name.to_string()).into());
+        }
+        let mut publishers = catalog.packages.iter().filter_map(|p| p.fmri.publisher());
+        if let Some(first) = publishers.next()
+            && let Some(other) = publishers.find(|other| *other != first)
+        {
+            return Err(Rejection::SeveralPublishers(first.into(), other.into()).into());
         }
 
         let name = repo.name();

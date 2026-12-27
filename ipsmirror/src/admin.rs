@@ -20,10 +20,9 @@ use ipsmirror_store::{FileFilter, RepoName, Sources};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::net::UnixListener;
-use tokio::task::spawn_blocking;
 
 use crate::api::{PruneCriteria, PruneRequest, Repo, RepoStatus, Status, Usage};
-use crate::mirror::Mirror;
+use crate::mirror::{Mirror, blocking};
 
 /// The socket for admin commands. Paths of sockets cannot be long.
 pub fn socket_path(state_dir: &Path) -> PathBuf {
@@ -70,8 +69,7 @@ where
 {
     post(
         async move |State(mirror): State<Arc<Mirror>>, Json(request): Json<Request>| {
-            let result = spawn_blocking(move || run(&mirror, request)).await;
-            respond(result.context("operation failed").flatten())
+            respond(blocking(move || run(&mirror, request)).await)
         },
     )
 }

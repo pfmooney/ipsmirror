@@ -73,6 +73,11 @@ pub enum Rejection {
     MissingFile(String),
     #[error("{0} is not listed in catalog.attrs")]
     UnlistedFile(String),
+    #[error(
+        "the catalog has packages of several publishers, such as {0} and {1}; add the one to \
+         mirror to the URL of the main source, as in http://host/repo/{0}"
+    )]
+    SeveralPublishers(String, String),
 }
 
 /// Adds the path to an I/O error.

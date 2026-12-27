@@ -21,17 +21,17 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::serve::ListenerExt;
 use futures_util::TryStreamExt;
+use ips_types::Fmri;
 use ipsmirror_fetch::Error as FetchError;
-use ipsmirror_store::{Error, Store};
+use ipsmirror_store::Error;
 use serde_json::{Map, json};
 use socket2::{SockRef, TcpKeepalive};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
-use tokio::task::spawn_blocking;
 use tokio_util::io::ReaderStream;
 
 use crate::download::Attempt;
-use crate::mirror::{ATTRS, Item, LiveRepo, Mirror, Progress};
+use crate::mirror::{ATTRS, Item, LiveRepo, Mirror, Progress, blocking};
 use crate::path::{Endpoint, Target, VERSIONS};
 
 /// How long requests can take to finish after a shutdown was requested.
@@ -39,10 +39,9 @@ pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
 const TEXT: &str = "text/plain; charset=utf-8";
 const FILE: &str = "application/data";
-/// For what stays the same as long as it exists.
-const IMMUTABLE: &str = "must-revalidate, no-transform, max-age=31536000";
-/// For everything else. Caches may store it, but have to ask each time.
-const CHANGING: &str = "no-cache, no-transform";
+/// Caches may store everything, but have to ask each time. Even manifests can be
+/// replaced, and files are not named by the hash of what is sent.
+const CACHING: &str = "no-cache, no-transform";
 
 /// Serves the repositories in the store to clients until `shutdown` completes,
 /// and then lets requests finish for a limited time.
@@ -131,12 +130,11 @@ async fn respond(
 ) -> anyhow::Result<Response> {
     let look_up = async |refreshed| {
         let (mirror, uri, headers) = (mirror.clone(), uri.clone(), headers.clone());
-        let answer = spawn_blocking(move || answer(&mirror, &uri, &headers, refreshed));
-        answer.await.context("request failed").flatten()
+        blocking(move || answer(&mirror, &uri, &headers, refreshed)).await
     };
     let mut answer = look_up(false).await?;
     if let Answer::AfterRefresh(repo) = answer {
-        repo.refresh_if_due().await;
+        repo.refresh_if_due().await?;
         answer = look_up(true).await?;
     }
     let status = match answer {
@@ -200,38 +198,40 @@ fn answer(
             None => Answer::AfterRefresh(live()?),
         })
     };
-    let (file, content_type, cache_control) = match &target.endpoint {
+    // Before the check of the publisher, which may be that of a newer catalog.
+    if !refreshed && matches!(&target.endpoint, Endpoint::Catalog(name) if name == ATTRS) {
+        return Ok(Answer::AfterRefresh(live()?));
+    }
+    // Without packages, any could be the right one.
+    let publisher = store.db().publisher(repo)?;
+    if let (Some(requested), Some(publisher)) = (&target.publisher, &publisher)
+        && requested != publisher
+    {
+        return Ok(Answer::NotFound);
+    }
+    let (file, content_type) = match &target.endpoint {
         Endpoint::Versions => return Ok(Answer::Ready(generated(TEXT, VERSIONS))),
         Endpoint::Publisher => {
-            let publishers = publishers(store, &target)?;
-            if publishers.is_empty() {
+            let Some(publisher) = publisher else {
                 return without_catalog();
-            }
-            return Ok(Answer::Ready(publisher_info(&publishers)));
+            };
+            return Ok(Answer::Ready(publisher_info(&publisher)));
         }
-        Endpoint::Status => {
-            return Ok(Answer::Ready(status(&publishers(store, &target)?)));
-        }
+        Endpoint::Status => return Ok(Answer::Ready(status(publisher))),
         Endpoint::Catalog(name) => {
-            if name == ATTRS && !refreshed {
-                return Ok(Answer::AfterRefresh(live()?));
-            }
             let Some(file) = store.find_catalog_file(repo, name)? else {
                 return without_catalog();
             };
-            // An empty catalog does not tell whose it is.
-            let publishers = store.db().publishers(repo)?;
-            if let Some(requested) = &target.publisher
-                && !publishers.is_empty()
-                && !publishers.contains(requested)
-            {
-                return Ok(Answer::NotFound);
-            }
-            (file, TEXT, CHANGING)
+            (file, TEXT)
         }
         Endpoint::Manifest(fmri) => {
+            // There may still be manifests of a former publisher.
+            let fmri = match publisher {
+                Some(_) => &Fmri::new(publisher.as_deref(), fmri.stem(), fmri.version().cloned())?,
+                None => fmri,
+            };
             if let Some(file) = store.find_manifest(repo, fmri)? {
-                (file, TEXT, IMMUTABLE)
+                (file, TEXT)
             } else if let Some(package) = store.db().catalog_package(repo, fmri)? {
                 return Ok(Answer::Fetch(live()?, Item::Manifest(package)));
             } else {
@@ -242,7 +242,7 @@ fn answer(
             let Some(file) = store.find_file(repo, name)? else {
                 return Ok(Answer::Fetch(live()?, Item::File(name.clone())));
             };
-            (file, FILE, IMMUTABLE)
+            (file, FILE)
         }
         Endpoint::Search(path) => {
             let query = uri.query().map(|query| format!("?{query}"));
@@ -250,13 +250,13 @@ fn answer(
             return Ok(Answer::Search(live()?, query));
         }
     };
-    let response = stored(file, content_type, cache_control, uri, headers);
+    let response = stored(file, content_type, uri, headers);
     Ok(Answer::Ready(response.context("cannot read stored file")?))
 }
 
 /// Streams a file that is still being fetched.
 fn incoming(attempt: Attempt) -> Response {
-    let headers = [(CONTENT_TYPE, FILE), (CACHE_CONTROL, IMMUTABLE)];
+    let headers = [(CONTENT_TYPE, FILE), (CACHE_CONTROL, CACHING)];
     // A response without content would be complete before the file is verified.
     let size = attempt.size.filter(|size| *size > 0);
     let size = size.map(|size| [(CONTENT_LENGTH, size.to_string())]);
@@ -284,29 +284,17 @@ async fn search(repo: &LiveRepo, query: String) -> Response {
     }
 }
 
-/// The publishers in the catalog, or only the requested one.
-fn publishers(store: &Store, target: &Target) -> ipsmirror_store::Result<Vec<String>> {
-    let mut publishers = store.db().publishers(&target.repo)?;
-    if let Some(requested) = &target.publisher {
-        publishers.retain(|publisher| publisher == requested);
-    }
-    Ok(publishers)
-}
-
 /// Without origins and mirrors, clients keep using the server they asked.
-fn publisher_info(publishers: &[String]) -> Response {
-    let publishers: Vec<_> = publishers
-        .iter()
-        .map(|name| json!({"alias": null, "name": name, "packages": [], "repositories": []}))
-        .collect();
-    let info = json!({"packages": [], "publishers": publishers, "version": 1});
+fn publisher_info(name: &str) -> Response {
+    let publisher = json!({"alias": null, "name": name, "packages": [], "repositories": []});
+    let info = json!({"packages": [], "publishers": [publisher], "version": 1});
     generated("application/vnd.pkg5.info", info.to_string())
 }
 
-fn status(publishers: &[String]) -> Response {
-    let publishers: Map<_, _> = publishers
-        .iter()
-        .map(|name| (name.clone(), json!({"status": "online"})))
+fn status(publisher: Option<String>) -> Response {
+    let publishers: Map<_, _> = publisher
+        .map(|name| (name, json!({"status": "online"})))
+        .into_iter()
         .collect();
     let status = json!({
         "repository": {"publishers": publishers, "status": "online"},
@@ -316,7 +304,7 @@ fn status(publishers: &[String]) -> Response {
 }
 
 fn generated(content_type: &'static str, body: impl Into<Body>) -> Response {
-    let headers = [(CONTENT_TYPE, content_type), (CACHE_CONTROL, CHANGING)];
+    let headers = [(CONTENT_TYPE, content_type), (CACHE_CONTROL, CACHING)];
     (headers, body.into()).into_response()
 }
 
@@ -324,7 +312,6 @@ fn generated(content_type: &'static str, body: impl Into<Body>) -> Response {
 fn stored(
     file: File,
     content_type: &'static str,
-    cache_control: &'static str,
     uri: &Uri,
     request: &HeaderMap,
 ) -> io::Result<Response> {
@@ -336,7 +323,7 @@ fn stored(
         .is_some_and(|known| known == modified.as_str());
     let headers = [
         (CONTENT_TYPE, content_type.to_owned()),
-        (CACHE_CONTROL, cache_control.to_owned()),
+        (CACHE_CONTROL, CACHING.to_owned()),
         (LAST_MODIFIED, modified),
         (CONTENT_LENGTH, metadata.len().to_string()),
     ];

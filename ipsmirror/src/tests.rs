@@ -38,6 +38,7 @@ const MANIFEST: &[u8] = include_bytes!("../../crates/ips-manifest/tests/data/rel
 const MANIFEST_PATH: &str = "manifest/0/release%2Fname@0.5.11%2C5.11-151060.8%3A20261218T185023Z";
 const FILE: &[u8] = include_bytes!("../tests/data/47c99df2ece1b3540639738b089e775f3c4e1d65");
 const FILE_PATH: &str = "file/1/47c99df2ece1b3540639738b089e775f3c4e1d65";
+const CACHE_CONTROL: &str = "no-cache, no-transform";
 const MODIFIED: &str = "Sun, 20 Dec 2026 22:44:29 GMT";
 
 const MODIFIED_SECONDS: u64 = 1_797_806_669;
@@ -241,8 +242,7 @@ async fn stored_files() {
             assert!(reply.body == content, "{path}");
             assert_eq!(reply.header("content-type"), Some(content_type));
             assert_eq!(reply.header("content-encoding"), None);
-            let cache_control = reply.header("cache-control").unwrap();
-            assert!(cache_control.contains("no-transform"));
+            assert_eq!(reply.header("cache-control"), Some(CACHE_CONTROL));
             let modified = reply.header("last-modified").unwrap();
             assert!(modified == MODIFIED || content == FILE);
 
@@ -252,6 +252,8 @@ async fn stored_files() {
             for name in ["content-length", "content-type", "last-modified"] {
                 assert_eq!(head.header(name), reply.header(name));
             }
+            let known = format!("If-Modified-Since: {modified}\r\n");
+            assert_eq!(server.request("GET", &path, &known).await.status, 304);
         }
     }
 }
@@ -319,27 +321,6 @@ async fn generated_documents() {
 }
 
 #[tokio::test]
-async fn several_publishers() {
-    let (_state, server) = TestServer::new().await;
-    let packages = json!({"x": [{"version": "1,5.11"}]});
-    let base = sign(json!({"one": packages, "two": packages}));
-    let repo = REPO.parse().unwrap();
-    put_catalog(server.store(), &repo, &base, MODIFIED_SECONDS);
-    for (path, expected) in [
-        ("publisher/0/", &["one", "two"][..]),
-        ("one/publisher/0/", &["one"]),
-        ("two/publisher/1/", &["two"]),
-    ] {
-        let reply = server.get(path).await;
-        let info: Value = serde_json::from_slice(&reply.body).unwrap();
-        let publishers = info["publishers"].as_array().unwrap();
-        let names: Vec<_> = publishers.iter().map(|p| &p["name"]).collect();
-        assert_eq!(names, expected, "{path}");
-    }
-    assert_eq!(server.get("omnios/publisher/0/").await.status, 404);
-}
-
-#[tokio::test]
 async fn empty_catalog() {
     let (_state, server) = TestServer::new().await;
     let base = sign(json!({"omnios": {}}));
@@ -380,7 +361,11 @@ async fn not_available() {
         // Another publisher
         "other/publisher/0",
         "other/catalog/1/catalog.attrs",
+        "other/catalog/1/catalog.base.C",
+        "other/search/1/x",
+        "other/status/0",
         &format!("other/{MANIFEST_PATH}"),
+        &format!("other/{FILE_PATH}"),
         // Hostile
         "catalog/1/../catalog.attrs",
         "catalog/1/..%2F..%2F..%2Fstate.db",

@@ -30,11 +30,11 @@ pub struct Config {
     pub max_requests_per_source: NonZeroU16,
     /// Seconds until a catalog is checked for changes again.
     #[serde(default = "refresh_cooldown")]
-    pub refresh_cooldown: u64,
+    pub refresh_cooldown: u32,
     /// Seconds that clients wait for such a check before they get the last
     /// known catalog. They give up on their own after 30 seconds.
     #[serde(default = "refresh_timeout")]
-    pub refresh_timeout: u64,
+    pub refresh_timeout: u32,
 }
 
 impl Config {
@@ -57,11 +57,11 @@ fn max_requests_per_source() -> NonZeroU16 {
     const { NonZeroU16::new(16).unwrap() }
 }
 
-fn refresh_cooldown() -> u64 {
+fn refresh_cooldown() -> u32 {
     300
 }
 
-fn refresh_timeout() -> u64 {
+fn refresh_timeout() -> u32 {
     5
 }
 
@@ -93,6 +93,14 @@ mod tests {
         ] {
             let error = format!("{:#}", read(text).unwrap_err());
             assert!(error.contains(expected), "{error}");
+        }
+        for setting in ["refresh_timeout", "refresh_cooldown"] {
+            let text = format!(
+                "listen = \"[::1]:0\"\nstate_dir = \"\"\n{setting} = {}",
+                i64::MAX
+            );
+            let error = format!("{:#}", read(&text).unwrap_err());
+            assert!(error.contains(setting), "{error}");
         }
         let error = Config::read("/nonexistent/file".as_ref()).unwrap_err();
         assert!(error.to_string().contains("/nonexistent/file"));

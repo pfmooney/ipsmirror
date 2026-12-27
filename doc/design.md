@@ -15,6 +15,13 @@ metadata operations reach it instead of the upstream repository.
   `/repo/{repo name}/{publisher}/catalog/1/...`. Both forms are accepted.
 - A repo mirrors a single publisher. For a depot with several, add one repo for
   each, with the publisher in the URL of the source: `http://host/repo/pub`.
+  A catalog with packages of several is refused, and the last good one stays.
+- Requests for any other publisher get a 404. As long as there is no catalog, or an
+  empty one, the publisher is not known, and any is accepted: a 404 would be final
+  for clients that only have to wait for the first catalog.
+- Caches may keep responses, but have to ask each time whether they are still
+  current. A manifest can be signed again under the same name, and the name of a
+  file does not tell how it was compressed.
 - Served endpoints: `versions/0`, `publisher/0` and `/1`, `catalog/1`,
   `manifest/0` and `/1`, `file/0` and `/1`, `status/0`. `search/1` is passed
   through to the main source. Publishing is not supported.
@@ -28,7 +35,9 @@ metadata operations reach it instead of the upstream repository.
 - **Catalog refresh** happens on demand. A request for `catalog.attrs` triggers
   an upstream check if the configured cooldown has expired. The request waits
   for the result up to a timeout, then falls back to the last good catalog.
-  Simultaneous requests share one check. An admin operation can force one.
+  Simultaneous requests share one check. An admin operation can force one, which
+  gets the catalog even if the source would say that it has not changed. A catalog
+  that turns out to be damaged is fetched again at once, in spite of the cooldown.
   The cooldown also starts when a check fails, unless no catalog is stored yet,
   as there would be nothing to serve meanwhile. With a timeout of 0, the last good
   catalog is always served at once, and the check runs in the background.
@@ -48,7 +57,8 @@ metadata operations reach it instead of the upstream repository.
 - **Manifests** are fetched eagerly in the background after a catalog change,
   with bounded concurrency. One requested by a client jumps the queue. The next
   successful catalog check resumes with those that are still missing, even if the
-  catalog is the same. They are stored on disk and parsed into SQLite. One that
+  catalog is the same. A client and the background task may fetch the same manifest
+  at the same time, and it is enough if one of them succeeds. They are stored on disk and parsed into SQLite. One that
   arrives after the catalog has changed, and lists another digest, is dropped.
 
 ## File store

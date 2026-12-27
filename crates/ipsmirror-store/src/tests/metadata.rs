@@ -62,7 +62,7 @@ fn catalog_switch() {
     let (dir, store, repo) = open_with_repo();
     let find = |name| store.find_catalog_file(&repo, name).unwrap();
     assert!(find("catalog.attrs").is_none());
-    assert!(store.db().publishers(&repo).unwrap().is_empty());
+    assert!(store.db().publisher(&repo).unwrap().is_none());
     let old = Catalog::new(&[package(A1, b"")]);
     let new = Catalog::new(&[package(A2, b""), package(B1, b"")]);
     old.put(&store, &repo).unwrap();
@@ -79,7 +79,7 @@ fn catalog_switch() {
     let again = store.new_catalog(&repo, written(&store, &new.attrs));
     assert!(again.unwrap().is_none());
     assert_eq!(store.db().missing_manifests(&repo).unwrap().len(), 2);
-    assert_eq!(store.db().publishers(&repo).unwrap(), ["pub"]);
+    assert_eq!(store.db().publisher(&repo).unwrap().unwrap(), "pub");
     drop(store);
     let store = Store::open(dir.path(), true).unwrap();
     assert_eq!(attrs(&store, &repo).unwrap(), new.attrs);

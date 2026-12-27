@@ -179,14 +179,14 @@ impl Database {
         })
     }
 
-    /// The publishers of the packages in the current catalog.
-    pub fn publishers(&self, repo: &RepoName) -> Result<Vec<String>> {
+    /// The publisher of all packages in the current catalog, if there are any.
+    pub fn publisher(&self, repo: &RepoName) -> Result<Option<String>> {
         let conn = self.lock();
-        let mut query = conn.prepare_cached(
-            "SELECT DISTINCT publisher FROM catalog_package WHERE repo_id = ? ORDER BY publisher",
-        )?;
-        let publishers = query.query_map([repo_id(&conn, repo)?], |row| row.get(0))?;
-        Ok(publishers.collect::<Result<_, _>>()?)
+        let publisher = conn
+            .prepare_cached("SELECT publisher FROM catalog_package WHERE repo_id = ? LIMIT 1")?
+            .query_row([repo_id(&conn, repo)?], |row| row.get(0))
+            .optional()?;
+        Ok(publisher)
     }
 
     /// Fails unless the repository still is what it was. Returns the number of
