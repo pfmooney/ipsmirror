@@ -14,7 +14,8 @@ mod fetch;
 mod request;
 mod source;
 
-use reqwest::StatusCode;
+pub use reqwest::StatusCode;
+pub use reqwest::header::HeaderValue;
 
 pub use fetch::{Client, Fetch, Response, Upstream};
 pub use request::{Priority, Request, Size};
@@ -55,9 +56,13 @@ impl Error {
     /// missing on a mirror is not reported as such while the main source is
     /// down.
     pub fn is_refusal(&self) -> bool {
-        // These two do not depend on what was requested.
-        const TEMPORARY: [StatusCode; 2] =
-            [StatusCode::REQUEST_TIMEOUT, StatusCode::TOO_MANY_REQUESTS];
+        // These do not depend on what was requested.
+        const TEMPORARY: [StatusCode; 4] = [
+            StatusCode::REQUEST_TIMEOUT,
+            StatusCode::MISDIRECTED_REQUEST,
+            StatusCode::TOO_EARLY,
+            StatusCode::TOO_MANY_REQUESTS,
+        ];
         matches!(self, Self::Status { status, .. }
             if status.is_client_error() && !TEMPORARY.contains(status))
     }

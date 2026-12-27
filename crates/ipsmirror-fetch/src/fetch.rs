@@ -2,6 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+use std::fmt;
 use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -13,7 +14,7 @@ use tokio::sync::Semaphore;
 use tokio::time::{Instant, sleep, timeout};
 use tracing::debug;
 
-use crate::source::{Permit, Source};
+use crate::source::{Permit, Rank, Source, Trial};
 use crate::{Error, Priority, Request, Size, SourceConfig};
 
 /// Short, as clients may have to wait this long to find out that a source is
@@ -45,7 +46,7 @@ pub(crate) async fn receive<T>(
 }
 
 /// The connection pool and total request limit shared by all repos.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct Client {
     http: reqwest::Client,
     slots: Arc<Semaphore>,
@@ -59,12 +60,35 @@ impl Client {
     pub fn new(max_requests: NonZeroU16) -> Result<Self, Error> {
         // The number of idle connections needs no limit of its own: they are
         // only opened for requests, whose number is limited.
+        // Auto-decompression features must remain disabled on `reqwest` so
+        // gzipped package files are received verbatim without `Accept-Encoding`.
         let http = reqwest::Client::builder()
             .user_agent(concat!("ipsmirror/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(CONNECT_TIMEOUT)
-            // Drops dead HTTP/2 connections, which would otherwise be used over
-            // and over again. Not all systems have a TCP timeout for that.
+            // Adaptive HTTP/2 flow-control window avoids capping high-BDP WAN
+            // downloads to the fixed 64 KiB default.
+            .http2_adaptive_window(true)
+            // Drops dead HTTP/2 connections (including idle ones), which would
+            // otherwise stall live requests. Not all systems have a TCP timeout
+            // for that.
             .http2_keep_alive_interval(STALL_TIMEOUT)
+            .http2_keep_alive_timeout(CONNECT_TIMEOUT)
+            .http2_keep_alive_while_idle(true)
+            .referer(false)
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 10 {
+                    attempt.error("too many redirects")
+                } else if attempt
+                    .previous()
+                    .last()
+                    .is_some_and(|prev| prev.scheme() == "https")
+                    && attempt.url().scheme() != "https"
+                {
+                    attempt.error("refusing redirect from https to non-https")
+                } else {
+                    attempt.follow()
+                }
+            }))
             .build()
             .map_err(Error::Client)?;
         Ok(Self {
@@ -75,6 +99,7 @@ impl Client {
 }
 
 /// The sources of one repo.
+#[derive(Debug)]
 pub struct Upstream {
     client: Client,
     main: Arc<Source>,
@@ -124,6 +149,7 @@ impl Upstream {
 
 /// A request that can be repeated until one of the sources has given a
 /// satisfying response.
+#[derive(Debug)]
 pub struct Fetch {
     client: Client,
     request: Request,
@@ -160,7 +186,7 @@ impl Fetch {
 
     async fn attempt(&mut self, since: Option<SystemTime>) -> Result<Response, Error> {
         let mut last_error = None;
-        while let Some(source) = self.next_source() {
+        while let Some((source, trial, is_retry)) = self.next_source() {
             let url = source.url(&self.request)?;
             // When the source goes down, this ends requests waiting for a permit
             // as well as those already sent. It is checked first, as the former
@@ -168,7 +194,7 @@ impl Fetch {
             let result = tokio::select! {
                 biased;
                 () = source.goes_down() => continue,
-                result = self.request(&source, url, since) => result,
+                result = self.request(&source, url, since, trial, is_retry) => result,
             };
             match result {
                 Err(error) if !error.is_refusal() => last_error = Some(error),
@@ -179,21 +205,21 @@ impl Fetch {
         Err(last_error.unwrap_or_else(|| Error::NoSource(self.request.to_string())))
     }
 
-    /// Takes the best source from those left.
-    fn next_source(&mut self) -> Option<Arc<Source>> {
+    /// Takes the best source from those left. Also returns the trial if it is due
+    /// for one, and whether this is the last resort.
+    fn next_source(&mut self) -> Option<(Arc<Source>, Option<Trial>, bool)> {
         let ranks = self.untried.iter().map(|source| source.rank(self.size));
         let best = ranks
             .zip(0..)
             .filter_map(|(rank, index)| Some((rank?, index)))
             .min();
-        let Some((_, index)) = best else {
-            return self.last_resort.take_if(|source| !source.is_down());
+        let Some((rank, index)) = best else {
+            let source = self.last_resort.take_if(|source| !source.is_down())?;
+            return Some((source, None, true));
         };
         let source = self.untried.remove(index);
-        if !self.is_search() {
-            source.picked();
-        }
-        Some(source)
+        let trial = (!self.is_search() && rank == Rank::Due).then(|| source.start_trial());
+        Some((source, trial, false))
     }
 
     /// Searches can take long, and tell nothing about how files are served.
@@ -206,12 +232,14 @@ impl Fetch {
         source: &Arc<Source>,
         url: Url,
         since: Option<SystemTime>,
+        trial: Option<Trial>,
+        is_retry: bool,
     ) -> Result<Response, Error> {
         let mut request = self.client.http.get(url.clone());
         if let Some(since) = since {
             request = request.header(IF_MODIFIED_SINCE, httpdate::fmt_http_date(since));
         }
-        if self.last_resort.is_none() {
+        if is_retry {
             sleep(RETRY_DELAY).await;
         }
 
@@ -233,22 +261,33 @@ impl Fetch {
         };
         source.answered();
         if let Err(error) = self.check(&http, since.is_some()) {
-            if let Some(source) = measured.filter(|_| !error.is_refusal()) {
-                source.failed(started, &error);
+            if let Some(source) = measured {
+                if !error.is_refusal() {
+                    source.failed(started, &error);
+                } else if !source.is_main() {
+                    source.mirror_refused(started, &error);
+                }
             }
             return Err(error);
         }
+        let now = Instant::now();
+        let complete = http.status() == StatusCode::NOT_MODIFIED;
         Ok(Response {
             url: url.to_string(),
             content_length: http.content_length(),
             http,
             measured,
+            _trial: trial,
             permit: Some(permit),
             size: self.size,
             started,
-            latency: started.elapsed(),
+            latency: now.saturating_duration_since(started),
             received: 0,
             transfer: Duration::ZERO,
+            caller_time: Duration::ZERO,
+            last_chunk_end: now,
+            complete,
+            errored: false,
         })
     }
 
@@ -259,7 +298,8 @@ impl Fetch {
         if conditional && status == StatusCode::NOT_MODIFIED {
             return Ok(());
         }
-        if !status.is_success() {
+        let ok = status == StatusCode::OK || (self.is_search() && status == StatusCode::NO_CONTENT);
+        if !ok {
             return Err(Error::Status { url: url(), status });
         }
         match response.content_length() {
@@ -281,6 +321,7 @@ pub struct Response {
     http: reqwest::Response,
     /// The source, if the response counts in its statistics.
     measured: Option<Arc<Source>>,
+    _trial: Option<Trial>,
     /// `None` after the end of the body or an error.
     permit: Option<Permit>,
     content_length: Option<u64>,
@@ -290,6 +331,23 @@ pub struct Response {
     received: u64,
     /// The time spent waiting for the body, without that taken by the caller.
     transfer: Duration,
+    /// Elapsed time between `chunk()` calls, used to detect caller-bound reads.
+    caller_time: Duration,
+    last_chunk_end: Instant,
+    complete: bool,
+    errored: bool,
+}
+
+impl fmt::Debug for Response {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Response")
+            .field("url", &self.url)
+            .field("status", &self.http.status())
+            .field("content_length", &self.content_length)
+            .field("received", &self.received)
+            .field("complete", &self.complete)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Response {
@@ -315,28 +373,40 @@ impl Response {
     /// Returns the next part of the body exactly as received, or `None` at its
     /// end. After an error, the response is of no further use.
     pub async fn chunk(&mut self) -> Result<Option<Bytes>, Error> {
+        if self.errored {
+            return Err(Error::NoSource(self.url.clone()));
+        }
+        if self.complete {
+            return Ok(None);
+        }
+        self.caller_time = self
+            .caller_time
+            .saturating_add(self.last_chunk_end.elapsed());
         let waiting = Instant::now();
         let error = match receive(&self.url, self.http.chunk()).await {
             Ok(Some(chunk)) => {
                 self.received += chunk.len() as u64;
-                self.transfer += waiting.elapsed();
-                if let Some(source) = &self.measured {
-                    source.progressed(self.latency, self.received, self.transfer);
-                }
+                self.transfer = self.transfer.saturating_add(waiting.elapsed());
+                self.last_chunk_end = Instant::now();
                 if self.received <= self.size.limit() {
+                    if let Some(source) = &self.measured {
+                        source.progressed(self.latency, self.received, self.transfer);
+                    }
                     return Ok(Some(chunk));
                 }
                 self.wrong_size()
             }
             Ok(None) if self.size.allows(self.received) => {
+                self.complete = true;
                 self.permit = None;
                 return Ok(None);
             }
             Ok(None) => self.wrong_size(),
             Err(error) => error,
         };
+        self.errored = true;
         self.permit = None;
-        match &self.measured {
+        match self.measured.take() {
             Some(source) if error.is_timeout() => source.stalled(self.started, &error),
             Some(source) => source.failed(self.started, &error),
             None => {}
@@ -358,7 +428,13 @@ impl Response {
             return;
         };
         match result {
-            Ok(()) => source.succeeded(self.latency, self.received, self.transfer),
+            Ok(()) if self.complete => {
+                // Skip throughput update if caller pauses between chunks
+                // dominated waiting for the network.
+                let transfer = (self.caller_time <= self.transfer).then_some(self.transfer);
+                source.succeeded(self.latency, self.received, transfer);
+            }
+            Ok(()) => {}
             Err(error) => source.failed(self.started, error),
         }
     }

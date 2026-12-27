@@ -8,6 +8,7 @@ mod fake;
 
 use std::error::Error as _;
 use std::num::NonZeroU16;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 
@@ -118,10 +119,14 @@ async fn requests_standard_paths() {
 #[tokio::test]
 async fn compressed_bodies_are_not_touched() {
     let body = b"\x1f\x8bnot really gzip";
-    let server =
-        FakeServer::start(move |_| Reply::ok(body).header("Content-Encoding", "gzip")).await;
-    let result = get(fetch(&unlimited(&server, &[]), file())).await;
-    assert_eq!(result.unwrap(), body);
+    for encoding in ["gzip", "deflate", "br", "zstd"] {
+        let server =
+            FakeServer::start(move |_| Reply::ok(body).header("Content-Encoding", encoding)).await;
+        let result = get(fetch(&unlimited(&server, &[]), file())).await;
+        assert_eq!(result.unwrap(), body, "{encoding}");
+        let head = server.requests().pop().unwrap();
+        assert!(!head.contains("accept-encoding"), "{head}");
+    }
 }
 
 #[tokio::test]
@@ -213,11 +218,11 @@ async fn file_missing_on_mirror() {
     let mirror = FakeServer::start(|_| Reply::status(404)).await;
     let main = FakeServer::start(|_| Reply::ok("found")).await;
     let upstream = unlimited(&main, &[&mirror]);
-    for _ in 0..3 {
+    for _ in 0..10 {
         assert_eq!(get(fetch(&upstream, file())).await.unwrap(), b"found");
     }
-    // Nothing is known about its speed, so the main source is preferred.
-    assert_eq!((mirror.requests().len(), main.requests().len()), (1, 3));
+    // It gets more than one chance, but not many.
+    assert_eq!((mirror.requests().len(), main.requests().len()), (3, 10));
 }
 
 #[tokio::test]
@@ -317,11 +322,13 @@ async fn source_that_never_answers() {
         assert!(matches!(error, Error::NoSource(_)));
         assert!(start.elapsed() < Duration::from_secs(1));
         assert_eq!(server.requests().len(), 2 + count);
-        skip(10).await;
+        // Each probe takes STALL_TIMEOUT (10s) to time out, then waits
+        // PROBE_INTERVAL (10s) under Delay tick behavior before probing again.
+        skip(20).await;
     }
 
     server.reply(100);
-    skip(10).await;
+    skip(20).await;
     settles_at(0, || upstream.is_main_down().into()).await;
     assert_eq!(get(fetch(&upstream, file())).await.unwrap(), b"back");
 }
@@ -712,4 +719,94 @@ async fn dropping_a_request_frees_its_permit() {
         assert_eq!(read(&mut response).await.unwrap(), b"done");
         assert_eq!(get(fetch(&upstream, file())).await.unwrap(), b"done");
     }
+}
+
+#[tokio::test]
+async fn cancelled_trial_does_not_banish_new_mirror() {
+    let mirror = FakeServer::start_paused(|_| Reply::ok("mirror")).await;
+    let main = FakeServer::start(|_| Reply::ok("main").slow(2, 0)).await;
+    let upstream = unlimited(&main, &[&mirror]);
+
+    // Start a trial on the new mirror and drop it mid-flight.
+    let mut trial = fetch(&upstream, file());
+    let pending = tokio::spawn(async move { trial.next_response().await });
+    settles_at(1, || mirror.requests().len()).await;
+    pending.abort();
+    let _ = pending.await;
+
+    // The mirror should still be tried on the next request instead of being
+    // banished for REFRESH_INTERVAL.
+    mirror.reply(10);
+    assert_eq!(get(fetch(&upstream, file())).await.unwrap(), b"mirror");
+}
+
+#[tokio::test]
+async fn mirror_returning_persistent_4xx_backs_off() {
+    let broken = Arc::new(AtomicBool::new(false));
+    let mirror = FakeServer::start({
+        let broken = broken.clone();
+        move |_| match broken.load(Relaxed) {
+            false => Reply::ok("mirror"),
+            true => Reply::status(403),
+        }
+    })
+    .await;
+    let main = FakeServer::start(|_| Reply::ok("main").slow(2, 0)).await;
+    let upstream = unlimited(&main, &[&mirror]);
+
+    // Measure both sources; mirror is faster.
+    assert_eq!(get(fetch(&upstream, file())).await.unwrap(), b"mirror");
+    assert_eq!(get(fetch(&upstream, file())).await.unwrap(), b"main");
+    assert_eq!(get(fetch(&upstream, file())).await.unwrap(), b"mirror");
+
+    // Now the mirror starts returning 403; it should back off immediately.
+    broken.store(true, Relaxed);
+    let before = mirror.requests().len();
+    for _ in 0..3 {
+        assert_eq!(get(fetch(&upstream, file())).await.unwrap(), b"main");
+    }
+    assert_eq!(mirror.requests().len(), before + 1);
+}
+
+#[tokio::test]
+async fn non_200_success_rejected_for_files_and_allowed_for_search() {
+    let server = FakeServer::start(|_| Reply::status(204)).await;
+    let upstream = unlimited(&server, &[]);
+    let err = fetch(&upstream, file()).next_response().await.unwrap_err();
+    assert!(matches!(err, Error::Status { status, .. } if status == 204));
+    let search = fetch(&upstream, Request::Search("1/x".into()))
+        .next_response()
+        .await
+        .unwrap();
+    assert_eq!(search.status(), 204);
+}
+
+/// Probes get an answer, but must not make clients wait for the mirror again.
+#[tokio::test]
+async fn mirror_that_only_answers_probes() {
+    let mirror = FakeServer::start(|path| match path {
+        "/repo/versions/0/" => Reply::ok(""),
+        _ => Reply::ok("too late").slow(11, 0),
+    })
+    .await;
+    let main = FakeServer::start(|_| Reply::ok("main")).await;
+    let upstream = unlimited(&main, &[&mirror]);
+    // The first request, and the first probe.
+    assert_eq!(get(fetch(&upstream, file())).await.unwrap(), b"main");
+    settles_at(2, || mirror.requests().len()).await;
+    for _ in 0..3 {
+        assert_eq!(get(fetch(&upstream, file())).await.unwrap(), b"main");
+    }
+    settles_at(2, || mirror.requests().len()).await;
+
+    // It is tried again less and less often.
+    let files = || {
+        let is_file = |head: &String| head.starts_with("get /repo/file/");
+        mirror.requests().into_iter().filter(is_file).count()
+    };
+    for _ in 0..60 {
+        skip(60).await;
+        assert_eq!(get(fetch(&upstream, file())).await.unwrap(), b"main");
+    }
+    assert!((2..=10).contains(&files()), "{}", files());
 }

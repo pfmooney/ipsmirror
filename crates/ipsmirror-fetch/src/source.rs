@@ -2,14 +2,15 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+use std::fmt;
 use std::mem::{replace, take};
 use std::num::NonZeroU16;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
-use reqwest::Url;
+use reqwest::{StatusCode, Url};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
-use tokio::time::{Instant, interval_at};
+use tokio::time::{Instant, MissedTickBehavior, interval_at};
 use tracing::{debug, info, warn};
 
 use crate::fetch::receive;
@@ -27,12 +28,16 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 /// to get new ones.
 const MAX_REFRESH_TRANSFER: Duration = Duration::from_secs(10);
 
-/// How long to avoid a source that failed. Doubles with each further failure.
+/// How long to avoid a source that failed. Doubles with each further failure, as
+/// a client may have to wait each time it is tried again.
 const MIN_BACKOFF: Duration = Duration::from_secs(5);
-const MAX_BACKOFF: Duration = Duration::from_secs(60);
+const MAX_BACKOFF: Duration = Duration::from_secs(3600);
 
 /// How often to check whether a source that is down is back.
 const PROBE_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Until then, a source that is down is not used even if there is no other.
+const MAX_PROBE_DELAY: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
 pub struct SourceConfig {
@@ -62,6 +67,23 @@ pub(crate) struct Permit {
     _total: OwnedSemaphorePermit,
 }
 
+/// Consecutive 404s on a mirror before it is treated as failing and backed off.
+const MIRROR_NOT_FOUND_THRESHOLD: u32 = 3;
+
+/// Lets the next request try a source if this one ends without telling anything
+/// about it, as when it is cancelled or the source lacks the file.
+pub(crate) struct Trial {
+    source: Arc<Source>,
+    /// Until when others leave the source alone because of this.
+    due: Instant,
+}
+
+impl Drop for Trial {
+    fn drop(&mut self) {
+        self.source.stats().cancel_trial(Instant::now(), self.due);
+    }
+}
+
 pub(crate) struct Source {
     /// For probes.
     http: reqwest::Client,
@@ -73,6 +95,16 @@ pub(crate) struct Source {
     stats: Mutex<Stats>,
     /// While true, a [`probe`] is running, and requests skip this source.
     down: watch::Sender<bool>,
+}
+
+impl fmt::Debug for Source {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Source")
+            .field("base", &self.base)
+            .field("is_main", &self.is_main)
+            .field("down", &self.is_down())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Source {
@@ -147,9 +179,13 @@ impl Source {
         (!self.is_down()).then(|| self.stats().rank(Instant::now(), size))
     }
 
-    /// To be called when the source was picked, before waiting for a permit.
-    pub fn picked(&self) {
-        self.stats().picked(Instant::now());
+    /// To be called when the source was picked as [`Rank::Due`], before waiting
+    /// for a permit.
+    pub fn start_trial(self: &Arc<Self>) -> Trial {
+        Trial {
+            source: self.clone(),
+            due: self.stats().picked(Instant::now()),
+        }
     }
 
     /// Records that there was a response, whatever its status.
@@ -162,17 +198,40 @@ impl Source {
         self.stats().progressed(latency, size, transfer);
     }
 
-    /// Records a complete and correct response.
-    pub fn succeeded(&self, latency: Duration, size: u64, transfer: Duration) {
+    /// Records a complete and correct response. `transfer` is `None` when the
+    /// caller paused longer than the network, so throughput is not updated.
+    pub fn succeeded(&self, latency: Duration, size: u64, transfer: Option<Duration>) {
         self.stats()
             .succeeded(Instant::now(), latency, size, transfer);
     }
 
+    /// Records a client error (4xx refusal) from a mirror. Non-404 errors back
+    /// off immediately; repeated 404s back off once the threshold is reached so
+    /// a stale or moved mirror does not stay ranked first permanently.
+    pub fn mirror_refused(&self, started: Instant, error: &Error) {
+        let is_not_found =
+            matches!(error, Error::Status { status, .. } if *status == StatusCode::NOT_FOUND);
+        let mut stats = self.stats();
+        if is_not_found {
+            stats.mirror_not_found += 1;
+            if stats.mirror_not_found < MIRROR_NOT_FOUND_THRESHOLD {
+                return;
+            }
+        }
+        let previous = stats.failed(Instant::now(), started);
+        drop(stats);
+        self.log_failure(previous, error);
+    }
+
     /// Records the failure of a request sent at `started`.
     pub fn failed(&self, started: Instant, error: &(dyn std::error::Error + 'static)) {
-        let backoff = self.stats().failed(Instant::now(), started);
-        // Only the first failure after a success is worth a warning.
-        if backoff.is_zero() {
+        let previous = self.stats().failed(Instant::now(), started);
+        self.log_failure(previous, error);
+    }
+
+    /// Only the first failure after a success is worth a warning.
+    fn log_failure(&self, previous: Duration, error: &(dyn std::error::Error + 'static)) {
+        if previous.is_zero() {
             warn!(source = self.base, error, "source failed");
         } else {
             debug!(source = self.base, error, "source failed");
@@ -187,11 +246,14 @@ impl Source {
         started: Instant,
         error: &(dyn std::error::Error + 'static),
     ) {
-        let answers = self.stats().answered.is_some_and(|at| at >= started);
+        let mut stats = self.stats();
+        let answers = stats.answered.is_some_and(|at| at >= started);
+        let previous = stats.failed(Instant::now(), started);
+        drop(stats);
         if answers {
-            self.failed(started, error);
+            self.log_failure(previous, error);
         } else {
-            self.mark_down(started, error);
+            self.mark_down(previous, error);
         }
     }
 
@@ -199,27 +261,30 @@ impl Source {
     /// This can happen, but if the last request before it failed too, the source
     /// is considered down, as it would keep delaying clients.
     pub fn stalled(self: &Arc<Self>, started: Instant, error: &(dyn std::error::Error + 'static)) {
-        let failed_before = matches!(&self.stats().failure, Some(f) if f.at < started);
+        let mut stats = self.stats();
+        let failed_before = matches!(&stats.failure, Some(f) if f.at < started);
+        let previous = stats.failed(Instant::now(), started);
+        drop(stats);
         if failed_before {
-            self.mark_down(started, error);
+            self.mark_down(previous, error);
         } else {
-            self.failed(started, error);
+            self.log_failure(previous, error);
         }
     }
 
-    fn mark_down(self: &Arc<Self>, started: Instant, error: &(dyn std::error::Error + 'static)) {
+    /// A source may answer probes, but no other requests. To keep these from
+    /// finding out about it again and again, probes only start after `delay`.
+    /// Once it is up, it still ranks behind working sources until it is due.
+    fn mark_down(self: &Arc<Self>, delay: Duration, error: &(dyn std::error::Error + 'static)) {
         if !self.down.send_if_modified(|down| !replace(down, true)) {
-            return self.failed(started, error);
+            return self.log_failure(delay, error);
         }
-        // A source may answer probes, but no other requests. The backoff keeps
-        // these from finding out about it again and again.
-        let backoff = self.stats().failed(Instant::now(), started);
         warn!(source = self.base, error, "source is down");
         tokio::spawn(probe(
             Arc::downgrade(self),
             self.down.subscribe(),
             self.http.clone(),
-            backoff,
+            delay.min(MAX_PROBE_DELAY),
         ));
     }
 
@@ -241,6 +306,7 @@ async fn probe(
     };
     let answer = async {
         let mut interval = interval_at(Instant::now() + delay, PROBE_INTERVAL);
+        interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             interval.tick().await;
             if receive(&url, http.get(&url).send()).await.is_ok() {
@@ -283,6 +349,8 @@ struct Stats {
     answered: Option<Instant>,
     /// Set from a failure until the next success.
     failure: Option<Failure>,
+    /// Consecutive 404 responses on a mirror since the last success.
+    mirror_not_found: u32,
     /// When to give the source a try regardless of the above.
     due: Instant,
 }
@@ -301,6 +369,7 @@ impl Stats {
             outdated: false,
             answered: None,
             failure: None,
+            mirror_not_found: 0,
             due: now,
         }
     }
@@ -330,7 +399,8 @@ impl Stats {
 
     /// A source that is due gets only one request to prove itself. The others
     /// go by what was known before until that has succeeded.
-    fn picked(&mut self, now: Instant) {
+    /// Returns when the next one gets its turn if nothing is heard of this one.
+    fn picked(&mut self, now: Instant) -> Instant {
         if now >= self.due {
             self.outdated = true;
             self.due = now
@@ -338,6 +408,15 @@ impl Stats {
                     .failure
                     .as_ref()
                     .map_or(REFRESH_INTERVAL, |failure| failure.backoff);
+        }
+        self.due
+    }
+
+    /// Has no effect if there was a success or failure since, which both change
+    /// `due` too.
+    fn cancel_trial(&mut self, now: Instant, due: Instant) {
+        if self.due == due {
+            self.due = now;
         }
     }
 
@@ -348,16 +427,27 @@ impl Stats {
             self.slowdown = 1.0;
         }
         if let Some(expected) = self.expected(size) {
-            let actual = latency + transfer;
-            self.slowdown = self.slowdown.max(actual.div_duration_f64(expected));
+            let actual = latency.saturating_add(transfer);
+            let ratio = actual.div_duration_f64(expected.max(Duration::from_millis(1)));
+            if ratio.is_finite() {
+                self.slowdown = self.slowdown.max(ratio);
+            }
         }
     }
 
-    fn succeeded(&mut self, now: Instant, mut latency: Duration, size: u64, transfer: Duration) {
-        if size < TYPICAL_SIZE {
+    fn succeeded(
+        &mut self,
+        now: Instant,
+        mut latency: Duration,
+        size: u64,
+        transfer: Option<Duration>,
+    ) {
+        if size < TYPICAL_SIZE
+            && let Some(transfer) = transfer
+        {
             // Too small to tell the throughput, but if it took long nevertheless,
             // that must not go unnoticed.
-            latency += transfer.saturating_sub(self.expected_transfer(size));
+            latency = latency.saturating_add(transfer.saturating_sub(self.expected_transfer(size)));
         }
         if take(&mut self.outdated) {
             self.latency = None;
@@ -366,17 +456,21 @@ impl Stats {
             // might never get a larger file again.
             self.transfer = self
                 .transfer
-                .filter(|_| size < TYPICAL_SIZE)
+                .filter(|_| size < TYPICAL_SIZE || transfer.is_none())
                 .map(|old| old / 2);
         }
-        let average = |old: Option<Duration>, new| Some(old.map_or(new, |old| (old + new) / 2));
+        let average =
+            |old: Option<Duration>, new| Some(old.map_or(new, |old| old.saturating_add(new) / 2));
         self.latency = average(self.latency, latency);
-        if size >= TYPICAL_SIZE {
+        if size >= TYPICAL_SIZE
+            && let Some(transfer) = transfer
+        {
             self.transfer = average(self.transfer, scale(transfer, TYPICAL_SIZE, size));
         }
         self.slowdown = 1.0;
         self.due = now + REFRESH_INTERVAL;
         self.failure = None;
+        self.mirror_not_found = 0;
     }
 
     /// Returns the backoff before this failure, which is zero for the first after
@@ -410,7 +504,7 @@ mod tests {
     fn measured(latency: Duration, size: u64, transfer: Duration) -> Stats {
         let now = Instant::now();
         let mut stats = Stats::new(now);
-        stats.succeeded(now, latency, size, transfer);
+        stats.succeeded(now, latency, size, Some(transfer));
         stats
     }
 
@@ -436,11 +530,11 @@ mod tests {
     fn small_bodies_do_not_affect_throughput() {
         let mut stats = measured(10 * MS, 64 * KIB, 640 * MS);
         // As fast as expected, and faster.
-        stats.succeeded(Instant::now(), 10 * MS, KIB, 10 * MS);
-        stats.succeeded(Instant::now(), 10 * MS, KIB, MS);
+        stats.succeeded(Instant::now(), 10 * MS, KIB, Some(10 * MS));
+        stats.succeeded(Instant::now(), 10 * MS, KIB, Some(MS));
         assert_eq!(expected(&stats, 64 * KIB), 650 * MS);
         // One that is slow does count, but not as low throughput.
-        stats.succeeded(Instant::now(), 10 * MS, KIB, 110 * MS);
+        stats.succeeded(Instant::now(), 10 * MS, KIB, Some(110 * MS));
         assert_eq!(expected(&stats, 64 * KIB), 700 * MS);
     }
 
@@ -452,8 +546,16 @@ mod tests {
         stats.progressed(10 * MS, 32 * KIB, 590 * MS);
         assert_eq!(expected(&stats, 0), 100 * MS);
         assert_eq!(expected(&stats, 64 * KIB), 1100 * MS);
-        stats.succeeded(Instant::now(), 10 * MS, 64 * KIB, 100 * MS);
+        stats.succeeded(Instant::now(), 10 * MS, 64 * KIB, Some(100 * MS));
         assert_eq!(expected(&stats, 0), 10 * MS);
+    }
+
+    #[test]
+    fn zero_expected_duration_does_not_pin_slowdown() {
+        let mut stats = measured(Duration::ZERO, 0, Duration::ZERO);
+        stats.progressed(Duration::ZERO, 1024, 5 * MS);
+        assert!(stats.slowdown.is_finite());
+        assert_ne!(expected(&stats, 1024), Duration::MAX);
     }
 
     #[test]
@@ -482,7 +584,7 @@ mod tests {
 
         // The small file must not make it look fast for large ones.
         stats.picked(later);
-        stats.succeeded(later, 10 * MS, KIB, 100 * MS);
+        stats.succeeded(later, 10 * MS, KIB, Some(100 * MS));
         let expected = Duration::from_millis(512_010);
         assert_eq!(stats.rank(later, 10240 * KIB), Rank::Working(expected));
     }
@@ -503,14 +605,14 @@ mod tests {
         assert_eq!(stats.rank(now, 0), Rank::Due);
         stats.picked(now);
         assert_eq!(stats.rank(now, 0), Rank::Working(Duration::MAX));
-        stats.succeeded(now, 900 * MS, 0, Duration::ZERO);
+        stats.succeeded(now, 900 * MS, 0, Some(Duration::ZERO));
 
         // Old measurements stay until there is a new one, which replaces them.
         let later = now + REFRESH_INTERVAL;
         assert_eq!(stats.rank(later, 0), Rank::Due);
         stats.picked(later);
         assert_eq!(stats.rank(later, 0), Rank::Working(900 * MS));
-        stats.succeeded(later, 10 * MS, 0, Duration::ZERO);
+        stats.succeeded(later, 10 * MS, 0, Some(Duration::ZERO));
         assert_eq!(stats.rank(later, 0), Rank::Working(10 * MS));
     }
 
@@ -523,7 +625,7 @@ mod tests {
         // Another request from the same time does not count.
         assert_eq!(stats.failed(now + MS, now - MS), MIN_BACKOFF);
 
-        for backoff in [5, 10, 20, 40, 60, 60] {
+        for backoff in [5, 10, 20, 40, 80, 160, 320, 640, 1280, 2560, 3600, 3600] {
             let backoff = Duration::from_secs(backoff);
             assert_eq!(stats.due, now + backoff);
             now = stats.due;
@@ -532,9 +634,23 @@ mod tests {
             assert_eq!(stats.rank(now, 0), Rank::Failing);
             assert_eq!(stats.failed(now, now), backoff);
         }
-        stats.succeeded(now, MS, 0, Duration::ZERO);
+        stats.succeeded(now, MS, 0, Some(Duration::ZERO));
         assert_eq!(stats.rank(now, 0), Rank::Working(MS));
         assert_eq!(stats.failed(now, now), Duration::ZERO);
+    }
+
+    #[test]
+    fn cancelled_trials_do_not_undo_what_others_found_out() {
+        let now = Instant::now();
+        let mut stats = Stats::new(now);
+        let due = stats.picked(now);
+        stats.cancel_trial(now, due);
+        assert_eq!(stats.rank(now, 0), Rank::Due);
+
+        let due = stats.picked(now);
+        stats.failed(now, now);
+        stats.cancel_trial(now, due);
+        assert_eq!(stats.rank(now, 0), Rank::Failing);
     }
 
     #[test]
