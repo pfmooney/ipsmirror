@@ -79,7 +79,8 @@ metadata operations reach it instead of the upstream repository.
   Without compressed hashes, the uncompressed ones are checked, against the file
   as received or after decompressing it.
 - Only files that appear in a stored manifest of the repo are fetched or served.
-  A request for any other gets a 404, without contacting a source.
+  A request for any other gets a 404, without contacting a source. Manifests of a
+  former publisher, which was replaced along with the sources, do not count.
 - All hashes a manifest lists for those bytes are checked, SHA-2 as well as
   SHA-1. A server-wide setting, on by default, controls the SHA-2 checks. When
   off, they are skipped wherever a SHA-1 hash covers the same bytes.

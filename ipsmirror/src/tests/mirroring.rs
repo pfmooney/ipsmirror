@@ -692,12 +692,21 @@ async fn damaged_catalog() {
     assert!(!requests.iter().any(|head| head.contains("if-modified")));
 }
 
-/// The source has the same package from two publishers.
+/// The source has the same package from two publishers, who have compressed the
+/// same file in different ways. Each also has a file of its own.
 #[tokio::test]
 async fn one_publisher_per_repo() {
-    let manifest = |publisher: &str| {
+    let shared = file_path(SMALL);
+    let compressed = |publisher: &str| format!("compressed by {publisher}").into_bytes();
+    let manifest = move |publisher: &str| {
         let fmri = format!("pkg://{publisher}/a@1,5.11:20260101T000000Z");
-        format!("set name=pkg.fmri value={fmri}\n").into_bytes()
+        let (shared, chash) = (sha1(SMALL), sha1(&compressed(publisher)));
+        let own = sha1(publisher.as_bytes());
+        format!(
+            "set name=pkg.fmri value={fmri}\nfile {shared} chash={chash} path=x\n\
+            file {own} chash={own} path=y\n"
+        )
+        .into_bytes()
     };
     let base = move |publishers: &[&str]| {
         let packages = publishers.iter().map(|publisher| {
@@ -717,6 +726,7 @@ async fn one_publisher_per_repo() {
         Reply::ok(match path {
             ATTRS => attrs(&base(publishers)),
             "catalog/1/catalog.base.C" => base(publishers),
+            _ if path.starts_with("file/") => compressed(publishers[0]),
             _ => manifest(publishers[0]),
         })
     })
@@ -746,10 +756,19 @@ async fn one_publisher_per_repo() {
         for path in [&path, &format!("{publisher}/{path}")] {
             assert_eq!(server.try_get(path).await, expected);
         }
+        let expected = Outcome::complete(&compressed(publisher));
+        let prefixed = format!("{publisher}/{shared}");
+        for path in [&shared, &prefixed] {
+            assert_eq!(server.try_get(path).await, expected);
+        }
+        let requests = requests(&main);
+        assert_eq!(requests.iter().filter(|path| **path == prefixed).count(), 1);
         for path in [ATTRS, &path, "search/1/x"] {
             let path = format!("{other}/{path}");
             assert_eq!(server.try_get(&path).await.status, 404, "{path}");
         }
+        let foreign = file_path(other.as_bytes());
+        assert_eq!(server.try_get(&foreign).await.status, 404);
         let versions = format!("{other}/versions/0");
         assert_eq!(server.try_get(&versions).await.status, 200);
     }

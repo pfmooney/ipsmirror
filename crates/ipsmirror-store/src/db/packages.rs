@@ -52,19 +52,17 @@ impl Database {
 
     /// What the stored manifests of a repository say about a file, those of
     /// the latest packages first. There is only one entry unless they differ.
+    ///
+    /// Manifests of a former publisher do not count, as its files may be
+    /// compressed in another way. As long as [`Self::publisher`] is not known,
+    /// all do.
     pub(crate) fn requirements(
         &self,
         repo: &RepoName,
         name: &ContentHash,
     ) -> Result<Vec<Requirement>> {
         let conn = self.lock();
-        let mut query = conn.prepare_cached(
-            "SELECT payload.* FROM payload
-            JOIN package_payload ON payload_id = payload.id
-            JOIN package ON package.id = package_id
-            WHERE payload.name = ? AND repo_id = ?
-            GROUP BY payload.id ORDER BY max(published) DESC",
-        )?;
+        let mut query = conn.prepare_cached(REQUIREMENTS)?;
         let rows = query.query_map(params![name.as_str(), repo_id(&conn, repo)?], |row| {
             Ok(Requirement {
                 file: Expected {
@@ -205,6 +203,16 @@ fn lookup_params<'a>(
     Ok((repo_id, fmri.stem(), version.to_string(), fmri.publisher()))
 }
 
+/// The `CROSS JOIN` has SQLite start with the name. It would otherwise go through
+/// all packages of the repository.
+const REQUIREMENTS: &str = "SELECT payload.* FROM payload
+    JOIN package_payload ON payload_id = payload.id
+    CROSS JOIN package ON package.id = package_id
+    WHERE payload.name = ?1 AND repo_id = ?2 AND publisher = ifnull(
+        (SELECT c.publisher FROM catalog_package c WHERE c.repo_id = ?2 LIMIT 1),
+        publisher)
+    GROUP BY payload.id ORDER BY max(published) DESC";
+
 const FIND_PAYLOAD: &str = "SELECT id FROM payload
     WHERE name = ? AND size IS ? AND compressed_size IS ?
         AND sha1 IS ? AND sha256 IS ? AND sha512t_256 IS ?
@@ -309,5 +317,20 @@ mod tests {
             .query_row(&sql, [None::<i64>; 9], |row| row.get("detail"))
             .unwrap();
         assert!(plan.contains("content_sha512t_256=?"), "{plan}");
+    }
+
+    /// Every request for a file needs these.
+    #[test]
+    fn requirements_are_found_by_name() {
+        let db = Database::open(":memory:".as_ref()).unwrap();
+        let sql = format!("EXPLAIN QUERY PLAN {REQUIREMENTS}");
+        let plan: String = db
+            .lock()
+            .query_row(&sql, [None::<i64>; 2], |row| row.get("detail"))
+            .unwrap();
+        assert!(
+            plan.contains("payload") && plan.contains("(name=?"),
+            "{plan}"
+        );
     }
 }

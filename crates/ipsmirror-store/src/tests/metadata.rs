@@ -311,13 +311,24 @@ fn payloads_of_a_repo() {
         A1,
         &[old.clone(), old.clone(), payload(b"y", b"y")],
     );
-    let find = |repo| store.db().requirements(repo, &old.name).unwrap();
-    let hashes: Vec<_> = find(&repo)
-        .into_iter()
-        .map(|requirement| requirement.file.digests.sha1.unwrap())
-        .collect();
-    let expected = [b"new", b"old"].map(|data| sha1(data).value().clone());
-    assert_eq!(hashes, expected);
+    let name = old.name;
+    let former = payload(b"x", b"former");
+    put_package(&store, &repo, "pkg://former/x@1,5.11", &[former]);
+    let find = |repo| {
+        let found = store.db().requirements(repo, &name).unwrap();
+        let hashes = found.into_iter().map(|r| r.file.digests.sha1.unwrap());
+        hashes.collect::<Vec<_>>()
+    };
+    let [new, old, former] =
+        [&b"new"[..], b"old", b"former"].map(|data| sha1(data).value().clone());
+    let all = [new.clone(), old.clone(), former];
+    assert_eq!(find(&repo), all);
+    Catalog::new(&[]).put(&store, &repo).unwrap();
+    assert_eq!(find(&repo), all);
+    // Older packages of the publisher count without being in the catalog.
+    let catalog = Catalog::new(&[package(B1, b"")]);
+    catalog.put(&store, &repo).unwrap();
+    assert_eq!(find(&repo), [new, old]);
     assert!(find(&other).is_empty());
 }
 
