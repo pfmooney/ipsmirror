@@ -22,7 +22,8 @@ metadata operations reach it instead of the upstream repository.
   to wait for the first catalog.
 - Caches may keep responses, but have to ask each time whether they are still
   current. A manifest can be signed again under the same name, and the name of a
-  file does not tell how it was compressed.
+  file does not tell how it was compressed. This includes errors: a file that is
+  not found becomes available once its manifest is stored.
 - Served endpoints: `versions/0`, `publisher/0` and `/1`, `catalog/1`,
   `manifest/0` and `/1`, `file/0` and `/1`, `status/0`. `search/1` is passed
   through to the main source. Publishing is not supported.

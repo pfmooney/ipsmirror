@@ -262,6 +262,27 @@ async fn stored_files() {
 }
 
 #[tokio::test]
+async fn caches_have_to_ask_each_time() {
+    let (_state, server) = TestServer::new().await;
+    let known = format!("If-Modified-Since: {MODIFIED}\r\n");
+    for (method, path, headers, status) in [
+        ("GET", "catalog/1/catalog.base.C", &*known, 304),
+        ("GET", "versions/0", "", 200),
+        ("GET", "search/1/x", "", 503),
+        ("POST", "versions/0", "", 405),
+    ] {
+        let path = format!("/repo/{REPO}/{path}");
+        let reply = server.request(method, &path, headers).await;
+        assert_eq!(reply.status, status, "{path}");
+        assert_eq!(reply.header("cache-control"), Some(CACHE_CONTROL));
+    }
+    // Not even a repository
+    let reply = server.request("GET", "/", "").await;
+    assert_eq!(reply.status, 404);
+    assert_eq!(reply.header("cache-control"), Some(CACHE_CONTROL));
+}
+
+#[tokio::test]
 async fn conditional_requests() {
     let (_state, server) = TestServer::new().await;
     let path = format!("/repo/{REPO}/catalog/1/catalog.base.C");

@@ -42,8 +42,9 @@ pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 const TEXT: &str = "text/plain; charset=utf-8";
 const FILE: &str = "application/data";
 /// Caches may store everything, but have to ask each time. Even manifests can be
-/// replaced, and files are not named by the hash of what is sent.
-const CACHING: &str = "no-cache, no-transform";
+/// replaced, files are not named by the hash of what is sent, and what is not
+/// found now can be available soon.
+const CACHING: HeaderValue = HeaderValue::from_static("no-cache, no-transform");
 
 /// Serves the repositories in the store to clients until `shutdown` completes,
 /// and then lets requests finish for a limited time.
@@ -54,6 +55,7 @@ pub async fn run(
 ) -> io::Result<()> {
     let router = Router::new()
         .route("/repo/{*path}", get(serve))
+        .layer(middleware::map_response(set_caching))
         .layer(middleware::from_fn(log_request))
         .with_state(mirror);
     // Connections to clients that vanished would otherwise stay open forever.
@@ -89,6 +91,11 @@ pub async fn run(
             Ok(())
         }
     }
+}
+
+async fn set_caching(mut response: Response) -> Response {
+    response.headers_mut().insert(CACHE_CONTROL, CACHING);
+    response
 }
 
 async fn log_request(
@@ -278,7 +285,7 @@ fn answer(
 
 /// Streams a file that is still being fetched.
 fn incoming(attempt: Attempt) -> Response {
-    let headers = [(CONTENT_TYPE, FILE), (CACHE_CONTROL, CACHING)];
+    let headers = [(CONTENT_TYPE, FILE)];
     // A response without content would be complete before the file is verified.
     let size = attempt.size.filter(|size| *size > 0);
     let size = size.map(|size| [(CONTENT_LENGTH, size.to_string())]);
@@ -304,14 +311,13 @@ async fn search(mirror: &Mirror, repo: &LiveRepo, query: String) -> Response {
     };
     match repo.search(query).await {
         Ok(results) => {
-            let headers = [(CACHE_CONTROL, HeaderValue::from_static(CACHING))];
             let content_type = results.content_type.map(|value| [(CONTENT_TYPE, value)]);
             // Unlike a body, which is dropped before its last piece was sent.
             let content = Bytes::from_owner(Results {
                 content: results.content,
                 _permit: permit,
             });
-            (results.status, headers, content_type, content).into_response()
+            (results.status, content_type, content).into_response()
         }
         // Clients distinguish these.
         Err(FetchError::Status { status, .. }) if status.is_client_error() => {
@@ -348,8 +354,7 @@ fn status(publisher: Option<String>) -> Response {
 }
 
 fn generated(content_type: &'static str, body: impl Into<Body>) -> Response {
-    let headers = [(CONTENT_TYPE, content_type), (CACHE_CONTROL, CACHING)];
-    (headers, body.into()).into_response()
+    ([(CONTENT_TYPE, content_type)], body.into()).into_response()
 }
 
 /// Streams a file, unless the client already has it.
@@ -384,7 +389,6 @@ fn stored(
     };
     let headers = [
         (CONTENT_TYPE, content_type.to_owned()),
-        (CACHE_CONTROL, CACHING.to_owned()),
         (ETAG, etag),
         (LAST_MODIFIED, modified),
         (CONTENT_LENGTH, metadata.len().to_string()),

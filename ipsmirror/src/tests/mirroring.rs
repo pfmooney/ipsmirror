@@ -613,7 +613,13 @@ async fn refused_or_unavailable() {
         put_catalog(server.store(), &repo, &site.base(), MODIFIED_SECONDS);
         assert_eq!(server.try_get(&known[1]).await.status, expected);
         assert_eq!(server.try_get(&manifest_path("b")).await.status, 404);
-        assert_eq!(server.try_get(&known[0]).await.status, 404);
+        // Caches must not keep this, as the file is known later.
+        for method in ["GET", "HEAD"] {
+            let path = format!("/repo/{REPO}/{}", known[0]);
+            let reply = server.request(method, &path, "").await;
+            assert_eq!(reply.status, 404);
+            assert_eq!(reply.header("cache-control"), Some(CACHE_CONTROL));
+        }
         assert!(
             requests(&main)
                 .iter()
