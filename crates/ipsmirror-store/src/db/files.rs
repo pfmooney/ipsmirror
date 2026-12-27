@@ -3,11 +3,15 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use ips_types::ContentHash;
-use rusqlite::{Connection, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::{Database, FileId, now, parsed, parsed_option};
 use crate::verify::{Digests, Measured};
 use crate::{FileKey, Result};
+
+pub(super) const FILE_DIGEST_COLUMNS: [&str; 3] = ["sha1", "sha256", "sha512t_256"];
+pub(super) const CONTENT_DIGEST_COLUMNS: [&str; 3] =
+    ["content_sha1", "content_sha256", "content_sha512t_256"];
 
 pub(crate) struct FileRow {
     pub id: FileId,
@@ -26,7 +30,7 @@ impl Database {
             let content = match row.get("content_size")? {
                 Some(size) => Some(Measured {
                     size,
-                    digests: digests(row, "content_")?,
+                    digests: digests(row, CONTENT_DIGEST_COLUMNS)?,
                 }),
                 None => None,
             };
@@ -35,7 +39,7 @@ impl Database {
                 key: file_key(row)?,
                 file: Measured {
                     size: row.get("size")?,
-                    digests: digests(row, "")?,
+                    digests: digests(row, FILE_DIGEST_COLUMNS)?,
                 },
                 content,
             })
@@ -77,17 +81,20 @@ impl Database {
 
     /// Records an access, and returns whether the file still has its row.
     pub(crate) fn file_accessed(&self, id: FileId) -> bool {
+        let conn = self.lock();
         let update = "UPDATE file SET accessed = ? WHERE id = ?";
-        match self.lock().execute(update, [now(), id.0]) {
+        match conn.execute(update, [now(), id.0]) {
             Ok(count) => count > 0,
-            // A full disk must not prevent reading. As this also prevents
-            // storing files, the row will not have been replaced.
+            // A full disk must not prevent reading, so verify existence with a
+            // read-only query if updating `accessed` fails.
             Err(error) => {
                 tracing::warn!(
                     error = &error as &dyn std::error::Error,
                     "cannot save access time"
                 );
-                true
+                conn.prepare_cached("SELECT 1 FROM file WHERE id = ?")
+                    .and_then(|mut q| q.query_row([id.0], |_| Ok(())).optional())
+                    .map_or(true, |row| row.is_some())
             }
         }
     }
@@ -113,11 +120,11 @@ pub(super) fn file_key(row: &Row) -> rusqlite::Result<FileKey> {
     })
 }
 
-/// Reads the columns whose names start with `prefix`.
-pub(super) fn digests(row: &Row, prefix: &str) -> rusqlite::Result<Digests> {
+/// Reads the three digest columns named in `columns`.
+pub(super) fn digests(row: &Row, columns: [&str; 3]) -> rusqlite::Result<Digests> {
     Ok(Digests {
-        sha1: parsed_option(row, &format!("{prefix}sha1"))?,
-        sha256: parsed_option(row, &format!("{prefix}sha256"))?,
-        sha512t_256: parsed_option(row, &format!("{prefix}sha512t_256"))?,
+        sha1: parsed_option(row, columns[0])?,
+        sha256: parsed_option(row, columns[1])?,
+        sha512t_256: parsed_option(row, columns[2])?,
     })
 }

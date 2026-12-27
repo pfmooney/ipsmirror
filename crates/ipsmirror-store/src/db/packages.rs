@@ -7,7 +7,7 @@ use ips_manifest::{Manifest, Payload, PayloadError};
 use ips_types::{ContentHash, Digest, Fmri, HashAlgorithm};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, named_params, params};
 
-use super::files::digests;
+use super::files::{CONTENT_DIGEST_COLUMNS, FILE_DIGEST_COLUMNS, digests};
 use super::{Database, Repo, conversion_error, current_id, fmri, parsed, parsed_option, repo_id};
 use crate::verify::{Digests, Expected, Measured, Requirement};
 use crate::{Error, RepoName, Result};
@@ -69,11 +69,11 @@ impl Database {
             Ok(Requirement {
                 file: Expected {
                     size: row.get("compressed_size")?,
-                    digests: digests(row, "")?,
+                    digests: digests(row, FILE_DIGEST_COLUMNS)?,
                 },
                 content: Expected {
                     size: row.get("size")?,
-                    digests: digests(row, "content_")?,
+                    digests: digests(row, CONTENT_DIGEST_COLUMNS)?,
                 },
             })
         })?;
@@ -89,7 +89,8 @@ impl Database {
                 LEFT JOIN catalog_package c USING (repo_id, stem, version, publisher)
                 WHERE p.repo_id = ?1 AND p.stem = ?2 AND p.version = ?3
                     AND p.publisher = ifnull(?4, p.publisher)
-                    AND p.manifest_sha1 = ifnull(c.manifest_sha1, p.manifest_sha1)",
+                    AND p.manifest_sha1 = ifnull(c.manifest_sha1, p.manifest_sha1)
+                ORDER BY (c.repo_id IS NOT NULL) DESC",
             )?
             .query_row(lookup_params(&conn, repo, fmri)?, |row| {
                 Ok(ManifestRow {
@@ -103,49 +104,79 @@ impl Database {
         Ok(row)
     }
 
-    pub(crate) fn insert_package(
+    /// Atomically replaces any existing manifest row for `fmri` with `manifest`,
+    /// returning the SHA-1 of the replaced manifest if one existed.
+    pub(crate) fn replace_package(
         &self,
         repo: &Repo,
         fmri: &Fmri,
         manifest: &Manifest,
         file: &Measured,
-    ) -> Result<()> {
-        let version = fmri.version();
-        let published = version.and_then(|version| version.timestamp());
-        self.transaction(|tx| {
-            // Changes a time like 20260131T235959Z to a format that SQLite
-            // understands.
+    ) -> Result<Option<ContentHash>> {
+        let version = fmri
+            .version()
+            .ok_or_else(|| Error::IncompleteFmri(fmri.to_string()))?;
+        let version_str = version.to_string();
+        let published = version.timestamp().map(|time| time.unix_seconds());
+        self.durable_transaction(|tx| {
+            let repo_id = current_id(tx, repo)?;
+            let existing: Option<(i64, ContentHash)> = tx
+                .prepare_cached(
+                    "SELECT id, manifest_sha1 FROM package
+                    WHERE repo_id = ? AND stem = ? AND version = ? AND publisher = ?",
+                )?
+                .query_row(
+                    params![repo_id, fmri.stem(), &version_str, fmri.publisher()],
+                    |row| Ok((row.get("id")?, parsed(row, "manifest_sha1")?)),
+                )
+                .optional()?;
+
+            let mut old_payloads = Vec::new();
+            let old_sha1 = if let Some((old_id, old_sha1)) = existing {
+                old_payloads = package_payload_ids(tx, old_id)?;
+                tx.prepare_cached("DELETE FROM package WHERE id = ?")?
+                    .execute([old_id])?;
+                Some(old_sha1)
+            } else {
+                None
+            };
+
             tx.prepare_cached(
                 "INSERT INTO package (repo_id, stem, version, publisher, published,
                     manifest_size, manifest_sha1)
-                VALUES (:repo_id, :stem, :version, :publisher,
-                    unixepoch(format('%s-%s-%s %s:%s:%s',
-                        substr(:published, 1, 4), substr(:published, 5, 2),
-                        substr(:published, 7, 2), substr(:published, 10, 2),
-                        substr(:published, 12, 2), substr(:published, 14, 2))),
-                    :size, :sha1)",
+                VALUES (:repo_id, :stem, :version, :publisher, :published, :size, :sha1)",
             )?
             .execute(named_params! {
-                ":repo_id": current_id(tx, repo)?,
+                ":repo_id": repo_id,
                 ":stem": fmri.stem(),
-                ":version": version.map(ToString::to_string),
+                ":version": &version_str,
                 ":publisher": fmri.publisher(),
-                ":published": published.map(|time| time.to_string()),
+                ":published": published,
                 ":size": file.size,
                 ":sha1": file.digests.sha1.as_ref().map(ContentHash::as_str),
             })?;
-            insert_payloads(tx, tx.last_insert_rowid(), manifest.payloads())
+            insert_payloads(tx, tx.last_insert_rowid(), manifest.payloads())?;
+            delete_orphaned_payloads(tx, &old_payloads)?;
+            Ok(old_sha1)
         })
     }
 
-    /// Deletes a package if it exists.
+    /// Deletes a package if it exists, along with any payloads no longer used.
     pub(crate) fn delete_package(&self, repo: &RepoName, fmri: &Fmri) -> Result<()> {
         self.durable_transaction(|tx| {
-            tx.prepare_cached(
-                "DELETE FROM package WHERE repo_id = ? AND stem = ? AND version = ?
-                    AND publisher = ?",
-            )?
-            .execute(lookup_params(tx, repo, fmri)?)?;
+            let id: Option<i64> = tx
+                .prepare_cached(
+                    "SELECT id FROM package WHERE repo_id = ? AND stem = ? AND version = ?
+                        AND publisher = ?",
+                )?
+                .query_row(lookup_params(tx, repo, fmri)?, |row| row.get(0))
+                .optional()?;
+            if let Some(id) = id {
+                let payloads = package_payload_ids(tx, id)?;
+                tx.prepare_cached("DELETE FROM package WHERE id = ?")?
+                    .execute([id])?;
+                delete_orphaned_payloads(tx, &payloads)?;
+            }
             Ok(())
         })
     }
@@ -231,6 +262,27 @@ fn insert_payloads(
             None => insert.insert(values)?,
         };
         link.execute([package_id, id])?;
+    }
+    Ok(())
+}
+
+fn package_payload_ids(tx: &Transaction, package_id: i64) -> Result<Vec<i64>> {
+    let mut query =
+        tx.prepare_cached("SELECT payload_id FROM package_payload WHERE package_id = ?")?;
+    let ids = query.query_map([package_id], |row| row.get(0))?;
+    Ok(ids.collect::<Result<_, _>>()?)
+}
+
+fn delete_orphaned_payloads(tx: &Transaction, payload_ids: &[i64]) -> Result<()> {
+    if payload_ids.is_empty() {
+        return Ok(());
+    }
+    let mut delete = tx.prepare_cached(
+        "DELETE FROM payload WHERE id = ?1
+            AND NOT EXISTS (SELECT 1 FROM package_payload WHERE payload_id = ?1)",
+    )?;
+    for &id in payload_ids {
+        delete.execute([id])?;
     }
     Ok(())
 }

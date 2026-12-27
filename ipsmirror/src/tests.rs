@@ -81,7 +81,7 @@ fn add_repo(store: &Store, name: &str) -> RepoName {
         main: "http://main.example".to_owned(),
         mirrors: ["http://mirror.example".to_owned()].into(),
     };
-    drop(store.db().add_repo(&repo, &sources).unwrap());
+    drop(store.add_repo(&repo, &sources).unwrap());
     repo
 }
 

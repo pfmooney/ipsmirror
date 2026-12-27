@@ -369,3 +369,25 @@ fn file_replaced_during_lookup() {
     assert_eq!(find_file(&store, &in_b, &b).unwrap(), b"b");
     check_invariants(&store);
 }
+
+#[test]
+fn lookup_file_distinguishes_unknown_and_missing() {
+    let (_dir, store) = open();
+    let data = gzip(CONTENT, 6);
+    let known = payload(CONTENT, &data);
+    let unknown = sha1(b"not in any manifest").value().clone();
+    let repo = add_repo(&store, "r", std::slice::from_ref(&known));
+    assert!(matches!(
+        store.lookup_file(&repo, &unknown).unwrap(),
+        FileLookup::Unknown
+    ));
+    assert!(matches!(
+        store.lookup_file(&repo, &known.name).unwrap(),
+        FileLookup::Missing
+    ));
+    put_file(&store, &repo, &known, &data).unwrap();
+    assert!(matches!(
+        store.lookup_file(&repo, &known.name).unwrap(),
+        FileLookup::Found(_)
+    ));
+}

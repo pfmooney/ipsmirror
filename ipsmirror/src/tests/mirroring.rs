@@ -160,7 +160,7 @@ async fn start_with(
     let state = tempfile::tempdir().unwrap();
     let store = Store::open(state.path(), true).unwrap();
     let repo = REPO.parse().unwrap();
-    drop(store.db().add_repo(&repo, sources).unwrap());
+    drop(store.add_repo(&repo, sources).unwrap());
     fill(&store);
     drop(store);
     let server = TestServer::start(state.path(), settings).await;

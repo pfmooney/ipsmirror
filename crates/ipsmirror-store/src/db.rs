@@ -11,7 +11,7 @@ mod query;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::str::FromStr;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ips_catalog::Package;
@@ -27,7 +27,7 @@ pub(crate) use packages::ManifestRow;
 pub use query::{FileFilter, FileId, FileInfo, RefreshState, RepoStatus, Status};
 
 /// To be raised with every change of the schema.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 /// The records about repositories, packages and files.
 ///
@@ -54,8 +54,7 @@ impl Database {
     }
 
     pub(crate) fn lock(&self) -> MutexGuard<'_, Connection> {
-        // A panic does no harm, as it rolls back an open transaction.
-        self.conn.lock().unwrap_or_else(PoisonError::into_inner)
+        self.conn.lock().expect("no panics while locked")
     }
 
     /// Runs a transaction that a power failure may undo. Later transactions
@@ -120,7 +119,7 @@ pub struct Repos {
 /// Repositories and their catalogs
 impl Database {
     /// Fails with [`Error::RepoExists`] if there already is one of this name.
-    pub fn add_repo(&self, repo: &RepoName, sources: &Sources) -> Result<Repos> {
+    pub(crate) fn add_repo(&self, repo: &RepoName, sources: &Sources) -> Result<Repos> {
         self.durable_transaction(|tx| {
             let added = tx.execute(
                 "INSERT INTO repo (name, url) VALUES (?, ?) ON CONFLICT DO NOTHING",
@@ -135,7 +134,7 @@ impl Database {
     }
 
     /// Replaces the sources of a repository, and keeps all that is stored.
-    pub fn set_sources(&self, repo: &RepoName, sources: &Sources) -> Result<Repos> {
+    pub(crate) fn set_sources(&self, repo: &RepoName, sources: &Sources) -> Result<Repos> {
         self.durable_transaction(|tx| {
             let id = repo_id(tx, repo)?;
             tx.execute(
@@ -184,10 +183,10 @@ impl Database {
         })
     }
 
-    /// The numbers of all current catalogs.
-    pub(crate) fn catalogs(&self) -> Result<Vec<(RepoName, i64)>> {
+    /// All repositories and the number of their current catalog, if any.
+    pub(crate) fn catalogs(&self) -> Result<Vec<(RepoName, Option<i64>)>> {
         let conn = self.lock();
-        let mut query = conn.prepare("SELECT * FROM repo WHERE catalog IS NOT NULL")?;
+        let mut query = conn.prepare("SELECT name, catalog FROM repo")?;
         let repos = query.query_map([], |row| Ok((parsed(row, "name")?, row.get("catalog")?)))?;
         Ok(repos.collect::<Result<_, _>>()?)
     }
@@ -249,20 +248,29 @@ fn open_exclusive(path: &Path) -> Result<Connection> {
     // With exclusive mode set before WAL is first used, no shared memory is
     // needed. The lock is taken by the first access, and kept.
     conn.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
-    conn.pragma_update(None, "journal_mode", "WAL")?;
-    conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "foreign_keys", true)?;
 
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    match tx.pragma_query_value(None, "user_version", |row| row.get(0))? {
-        0 => {
-            tx.execute_batch(include_str!("db/schema.sql"))?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    // Check schema version before switching to WAL mode so an unknown-schema
+    // database is not mutated before we refuse it.
+    let version: i64 = {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version != 0 && version != SCHEMA_VERSION {
+            return Err(Error::UnknownSchema(version));
         }
-        SCHEMA_VERSION => {}
-        version => return Err(Error::UnknownSchema(version)),
+        tx.commit()?;
+        version
+    };
+
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    if version == 0 {
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(include_str!("db/schema.sql"))?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.commit()?;
     }
-    tx.commit()?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
     Ok(conn)
 }
 
@@ -370,8 +378,14 @@ fn now() -> i64 {
 
 fn to_seconds(time: SystemTime) -> i64 {
     match time.duration_since(UNIX_EPOCH) {
-        Ok(after) => after.as_secs() as i64,
-        Err(before) => -(before.duration().as_secs() as i64),
+        Ok(after) => i64::try_from(after.as_secs()).unwrap_or(i64::MAX),
+        Err(before) => {
+            let duration = before.duration();
+            let secs = duration
+                .as_secs()
+                .saturating_add(u64::from(duration.subsec_nanos() > 0));
+            i64::try_from(secs).map_or(i64::MIN, |s| -s)
+        }
     }
 }
 

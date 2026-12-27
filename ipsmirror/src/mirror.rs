@@ -92,7 +92,7 @@ impl Mirror {
     /// other changes below.
     pub fn add_repo(&self, name: &RepoName, sources: Sources) -> anyhow::Result<()> {
         let sources = valid(sources)?;
-        self.publish(self.store.db().add_repo(name, &sources)?);
+        self.publish(self.store.add_repo(name, &sources)?);
         tracing::info!(%name, ?sources, "repository added");
         self.start_refresh(name);
         Ok(())
@@ -101,7 +101,7 @@ impl Mirror {
     /// Replaces the sources of a repository, and checks for a new catalog.
     pub fn set_sources(&self, name: &RepoName, sources: Sources) -> anyhow::Result<()> {
         let sources = valid(sources)?;
-        self.publish(self.store.db().set_sources(name, &sources)?);
+        self.publish(self.store.set_sources(name, &sources)?);
         tracing::info!(%name, ?sources, "repository changed");
         self.start_refresh(name);
         Ok(())

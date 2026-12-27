@@ -102,8 +102,7 @@ impl Database {
     /// Lists stored files, ordered by key.
     pub fn list_files(&self, filter: &FileFilter) -> Result<Vec<FileInfo>> {
         let conn = self.lock();
-        let sql = format!("SELECT * FROM file WHERE {IS_SELECTED} ORDER BY name, variant");
-        let mut query = conn.prepare_cached(&sql)?;
+        let mut query = conn.prepare_cached(LIST_FILES_SQL)?;
         let files = query.query_map(&filter_params(filter).each_ref().map(as_param), file_info)?;
         Ok(files.collect::<Result<_, _>>()?)
     }
@@ -115,9 +114,8 @@ impl Database {
         ids: &[FileId],
         filter: &FileFilter,
     ) -> Result<Vec<FileInfo>> {
-        let sql = format!("DELETE FROM file WHERE id = :id AND {IS_SELECTED} RETURNING *");
         self.durable_transaction(|tx| {
-            let mut delete = tx.prepare_cached(&sql)?;
+            let mut delete = tx.prepare_cached(DELETE_FILES_SQL)?;
             let filter = filter_params(filter);
             let mut params = filter.each_ref().map(as_param).to_vec();
             let mut deleted = Vec::new();
@@ -133,18 +131,18 @@ impl Database {
     pub fn status(&self) -> Result<Status> {
         let conn = self.lock();
         let mut query = conn.prepare_cached(
-            "SELECT *,
+            "SELECT repo.*,
                 (SELECT count(*) FROM catalog_package WHERE repo_id = repo.id) AS catalog_packages,
                 (SELECT count(*) FROM package WHERE repo_id = repo.id) AS manifests,
                 (SELECT ifnull(sum(manifest_size), 0) FROM package WHERE repo_id = repo.id)
                     AS manifest_bytes,
-                count(size) AS files,
-                ifnull(sum(size), 0) AS file_bytes
+                count(used.size) AS files,
+                ifnull(sum(used.size), 0) AS file_bytes
             FROM repo LEFT JOIN (
                 SELECT DISTINCT repo_id, file.id, size
                 FROM file JOIN file_use ON file_id = file.id JOIN package ON package.id = package_id
-            ) ON repo_id = repo.id
-            GROUP BY repo.id ORDER BY name",
+            ) AS used ON used.repo_id = repo.id
+            GROUP BY repo.id ORDER BY repo.name",
         )?;
         let repos = query.query_map([], |row| {
             Ok(RepoStatus {
@@ -169,7 +167,9 @@ impl Database {
 }
 
 /// Whether a file meets a [`FileFilter`].
-const IS_SELECTED: &str = "size >= ifnull(:min_size, 0)
+macro_rules! is_selected {
+    () => {
+        "size >= ifnull(:min_size, 0)
     AND (:downloaded IS NULL OR downloaded < :downloaded)
     AND (:accessed IS NULL OR ifnull(accessed, downloaded) < :accessed)
     AND CASE
@@ -184,7 +184,21 @@ const IS_SELECTED: &str = "size >= ifnull(:min_size, 0)
             FROM file_use JOIN package ON package.id = package_id
                 JOIN repo ON repo.id = repo_id
             WHERE file_id = file.id)
-        END";
+        END"
+    };
+}
+
+const LIST_FILES_SQL: &str = concat!(
+    "SELECT * FROM file WHERE ",
+    is_selected!(),
+    " ORDER BY name, variant"
+);
+
+const DELETE_FILES_SQL: &str = concat!(
+    "DELETE FROM file WHERE id = :id AND ",
+    is_selected!(),
+    " RETURNING *"
+);
 
 type Param<T> = (&'static str, T);
 

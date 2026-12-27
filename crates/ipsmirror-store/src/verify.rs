@@ -185,6 +185,10 @@ impl Requirement {
     }
 }
 
+/// Upper bound on decompressed size when a manifest omits `pkg.size`.
+/// Prevents a small gzip bomb from spinning a blocking worker indefinitely.
+const MAX_UNBOUNDED_CONTENT_SIZE: u64 = 4 * 1024 * 1024 * 1024;
+
 /// Checks a complete file. If size and hashes of its content were needed for
 /// this, they are returned.
 pub(crate) fn check_file(
@@ -201,11 +205,12 @@ pub(crate) fn check_file(
     }
 
     // The largest acceptable size limits what a small file can expand to.
-    // Where it is unknown, only time is at stake, as the output is not kept.
+    // Only consider requirements whose compressed-file constraints (e.g. csize)
+    // already match, so mismatched files are rejected without decompressing.
     let content_sizes = requirements
         .iter()
-        .filter(|r| r.needs_content())
-        .map(|r| r.content.size.unwrap_or(u64::MAX));
+        .filter(|r| r.needs_content() && r.file.accepts(file))
+        .map(|r| r.content.size.unwrap_or(MAX_UNBOUNDED_CONTENT_SIZE));
     let Some(max_size) = content_sizes.max() else {
         return Err(Rejection::Mismatch.into());
     };
@@ -226,8 +231,15 @@ pub(crate) fn check_manifest(
     actual: &Digests,
 ) -> Result<Manifest, Rejection> {
     let expected = package.manifest_digest.as_ref();
-    if expected.is_some_and(|expected| Some(expected.value()) != actual.sha1.as_ref()) {
-        return Err(Rejection::Mismatch);
+    if let Some(expected) = expected {
+        let actual_value = match expected.algorithm() {
+            HashAlgorithm::Sha1 => actual.sha1.as_ref(),
+            HashAlgorithm::Sha256 => actual.sha256.as_ref(),
+            HashAlgorithm::Sha512t256 => actual.sha512t_256.as_ref(),
+        };
+        if actual_value != Some(expected.value()) {
+            return Err(Rejection::Mismatch);
+        }
     }
     let manifest = Manifest::parse(str::from_utf8(content)?.lines())?;
     let is_same = |fmri: &Fmri| {

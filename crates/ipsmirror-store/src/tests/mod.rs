@@ -152,7 +152,7 @@ fn sources(main: &str, mirrors: &[&str]) -> Sources {
 fn add_empty_repo(store: &Store, name: &str) -> RepoName {
     let repo = repo(name);
     let sources = sources("http://main", &["http://mirror"]);
-    drop(store.db().add_repo(&repo, &sources).unwrap());
+    drop(store.add_repo(&repo, &sources).unwrap());
     repo
 }
 
@@ -277,8 +277,13 @@ fn check_invariants(store: &Store) {
         .map(Result::unwrap)
         .collect();
     for (repo, fmri, sha1_known) in manifest_rows(store) {
-        let key = Some((repo, fmri));
-        let found = on_disk.iter().find(|manifest| manifest.key == key);
+        let found = on_disk.iter().find(|manifest| {
+            manifest.key.as_ref().is_some_and(|key| {
+                key.repo == repo
+                    && key.sha1.as_str() == sha1_known
+                    && key.fmri.as_ref().is_none_or(|f| f == &fmri)
+            })
+        });
         let content = fs::read(&found.unwrap().path).unwrap();
         assert_eq!(sha1(&content).value().as_str(), sha1_known);
     }
@@ -322,17 +327,28 @@ fn unknown_versions() {
     drop(store);
     let layout = dir.path().join("layout");
     let known = fs::read(&layout).unwrap();
-    fs::write(&layout, "2\n").unwrap();
-    let error = Store::open(dir.path(), true).unwrap_err();
-    assert!(matches!(error, Error::UnknownLayout(version) if version == "2"));
+    for bad in ["1\n", "3\n"] {
+        fs::write(&layout, bad).unwrap();
+        let error = Store::open(dir.path(), true).unwrap_err();
+        assert!(matches!(error, Error::UnknownLayout(version) if version == bad.trim_end()));
+    }
 
     fs::write(&layout, known).unwrap();
-    for version in [1, 3] {
-        let conn = Connection::open(dir.path().join("state.db")).unwrap();
+    for version in [1, 2, 4] {
+        let db_path = dir.path().join("state.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.pragma_update(None, "journal_mode", "DELETE").unwrap();
         conn.pragma_update(None, "user_version", version).unwrap();
         drop(conn);
         let error = Store::open(dir.path(), true).unwrap_err();
         assert!(matches!(error, Error::UnknownSchema(found) if found == version));
+        // Unknown-schema database must not have been mutated to WAL mode.
+        assert!(!dir.path().join("state.db-wal").exists());
+        let conn = Connection::open(&db_path).unwrap();
+        let mode: String = conn
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "delete");
     }
 }
 

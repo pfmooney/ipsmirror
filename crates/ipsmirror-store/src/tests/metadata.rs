@@ -36,18 +36,18 @@ fn repo_sources() {
     let old = sources("http://main", &["http://mirror"]);
     assert_eq!(current(&store), [(repo.clone(), old.clone())].into());
     let new = sources("http://new", &["http://b", "http://a"]);
-    let error = store.db().add_repo(&repo, &new).unwrap_err();
+    let error = store.add_repo(&repo, &new).unwrap_err();
     assert!(matches!(error, Error::RepoExists(name) if name == repo));
-    let error = store.db().set_sources(&other, &new).unwrap_err();
+    let error = store.set_sources(&other, &new).unwrap_err();
     assert!(matches!(error, Error::UnknownRepo(_)));
     assert_eq!(current(&store)[&repo], old);
 
     let catalog = Catalog::new(&[package(A1, &manifest(A1, &[]))]);
     catalog.put(&store, &repo).unwrap();
     put_package(&store, &repo, A1, &[]);
-    let first = store.db().set_sources(&repo, &new).unwrap();
+    let first = store.set_sources(&repo, &new).unwrap();
     let alone = sources("http://main", &[]);
-    let second = store.db().add_repo(&other, &alone).unwrap();
+    let second = store.add_repo(&other, &alone).unwrap();
     assert!(second.number > first.number);
     assert_eq!((first.by_name.len(), second.by_name.len()), (1, 2));
     drop(store);
@@ -528,54 +528,211 @@ fn removal() {
 #[test]
 fn outdated_repos() {
     let (_dir, store, name) = open_with_repo();
-    let store = Rc::new(store);
+    let store = std::sync::Arc::new(store);
     let text = manifest(A1, &[]);
     let package = package(A1, &text);
     let catalog = Catalog::new(std::slice::from_ref(&package));
     let put_catalog = |repo: &Repo| catalog.put_as(&store, repo);
     let put_manifest = |repo: &Repo| store.put_manifest(repo, &package, written(&store, &text));
-    // Changes the sources at one of the points before the final commit.
-    let change_at_point = |index| {
-        let (store, name) = (store.clone(), name.clone());
-        let mut action: Box<dyn FnOnce()> = Box::new(move || {
-            let sources = sources("http://new", &[]);
-            drop(store.db().set_sources(&name, &sources).unwrap());
+
+    // Change sources before the operation acquires the repo claim (e.g. while
+    // downloading/syncing). `set_sources` itself acquires `Subject::Repo`, so
+    // once `put_manifest`/`put_catalog` holds the claim they serialize cleanly.
+    let mut repos = vec![current(&store, &name)];
+    for put in [&put_catalog as &dyn Fn(&Repo) -> Result<()>, &put_manifest] {
+        at_next_point({
+            let (store, name) = (store.clone(), name.clone());
+            move || {
+                drop(
+                    store
+                        .set_sources(&name, &sources("http://new", &[]))
+                        .unwrap(),
+                );
+            }
         });
-        for _ in 0..index {
-            action = Box::new(|| at_next_point(action));
-        }
-        at_next_point(action);
-    };
-    let check = |result| {
+        let result = put(&repos[0]);
         assert!(matches!(result, Err(Error::RepoChanged(_))), "{result:?}");
         assert!(attrs(&store, &name).is_none());
         assert_eq!(manifest_rows(&store), []);
         assert_eq!(store.disk().manifests().unwrap().count(), 0);
         check_invariants(&store);
-    };
-
-    let mut repos = vec![current(&store, &name)];
-    for index in 0..4 {
-        for put in [&put_catalog as &dyn Fn(&Repo) -> Result<()>, &put_manifest] {
-            change_at_point(index);
-            check(put(&repos[0]));
-            repos.insert(0, current(&store, &name));
-            assert!(repos[0].version > repos[1].version);
-        }
+        repos.insert(0, current(&store, &name));
+        assert!(repos[0].version > repos[1].version);
     }
     assert_eq!(*repos[0].sources(), sources("http://new", &[]));
+
+    // Replacing an *existing* manifest with an outdated `Repo` handle must keep
+    // the previously stored manifest intact.
+    put_package(&store, &name, A1, &[]);
+    let old_repo = current(&store, &name);
+    drop(
+        store
+            .set_sources(&name, &sources("http://newer", &[]))
+            .unwrap(),
+    );
+    let updated_text = manifest(A1, &[payload(b"z", b"z")]);
+    let updated_pkg = super::package(A1, &updated_text);
+    let result = store.put_manifest(&old_repo, &updated_pkg, written(&store, &updated_text));
+    assert!(matches!(result, Err(Error::RepoChanged(_))), "{result:?}");
+    let found = store.find_manifest(&name, &A1.parse().unwrap()).unwrap();
+    assert_eq!(read(found.unwrap()), text);
+    assert_eq!(store.disk().manifests().unwrap().count(), 1);
+    check_invariants(&store);
 
     drop(store.remove_repo(&name).unwrap());
     let new = current(&store, &add_empty_repo(&store, name.as_str()));
     assert!(new.version > repos[0].version);
     for repo in repos {
-        check(put_catalog(&repo));
-        check(put_manifest(&repo));
-        check(store.db().record_refresh(&repo, Ok(())));
+        assert!(matches!(put_catalog(&repo), Err(Error::RepoChanged(_))));
+        assert!(matches!(put_manifest(&repo), Err(Error::RepoChanged(_))));
+        assert!(matches!(
+            store.db().record_refresh(&repo, Ok(())),
+            Err(Error::RepoChanged(_))
+        ));
     }
     let state = store.db().refresh_state(&name).unwrap();
     assert_eq!(state, RefreshState::default());
     put_catalog(&new).unwrap();
+}
+
+/// Replacing a manifest is atomic: a concurrent `remove_files` must not prune
+/// files still used by the package, and orphan payloads are cleaned up.
+#[test]
+fn manifest_replacement_is_atomic_against_prune() {
+    let (_dir, store, repo) = open_with_repo();
+    let store = std::sync::Arc::new(store);
+    let kept = payload(b"kept", b"kept");
+    let dropped = payload(b"dropped", b"dropped");
+    put_package(&store, &repo, A1, &[kept.clone(), dropped.clone()]);
+    put_file(&store, &repo, &kept, b"kept").unwrap();
+    put_file(&store, &repo, &dropped, b"dropped").unwrap();
+
+    // Run `prune --unused` right at `"manifest in place"` (before DB swap).
+    let replacement_text = manifest(A1, std::slice::from_ref(&kept));
+    let replacement_pkg = package(A1, &replacement_text);
+    at_next_point({
+        let (store, repo, kept) = (store.clone(), repo.clone(), kept.clone());
+        move || {
+            // Skip "manifest synced", fire at "manifest in place".
+            at_next_point(move || {
+                let unused = FileFilter {
+                    unused: true,
+                    ..Default::default()
+                };
+                assert!(store.remove_files(&unused).unwrap().is_empty());
+                assert!(find_file(&store, &repo, &kept).is_some());
+            });
+        }
+    });
+    store
+        .put_manifest(
+            &current(&store, &repo),
+            &replacement_pkg,
+            written(&store, &replacement_text),
+        )
+        .unwrap();
+
+    // Only the old manifest file was removed; `kept` is still present, `dropped` is now unused.
+    assert_eq!(store.disk().manifests().unwrap().count(), 1);
+    assert_eq!(find_file(&store, &repo, &kept).unwrap(), b"kept");
+    let unused = FileFilter {
+        unused: true,
+        ..Default::default()
+    };
+    let removed = store.remove_files(&unused).unwrap();
+    assert_eq!(removed.len(), 1);
+    assert_eq!(removed[0].key.name, dropped.name);
+
+    // Orphan payload row for `dropped` was cleaned up on replacement.
+    let payload_count: i64 = store
+        .db()
+        .lock()
+        .query_row("SELECT count(*) FROM payload", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(payload_count, 1);
+    check_invariants(&store);
+}
+
+/// A file verified by its compressed hash in one repo is not pruned while
+/// another repo references it only by uncompressed content hash.
+#[test]
+fn uncompressed_payload_protects_compressed_verified_file() {
+    let (_dir, store, repo) = open_with_repo();
+    let other = add_empty_repo(&store, "other");
+    let content = b"shared content across repos";
+    let compressed = gzip(content, 6);
+    let with_chash = payload(content, &compressed);
+    let plain = plain_payload(content);
+
+    put_package(&store, &repo, A1, std::slice::from_ref(&with_chash));
+    put_package(&store, &other, A1, std::slice::from_ref(&plain));
+    put_file(&store, &repo, &with_chash, &compressed).unwrap();
+
+    // Pruning files used only by `repo` must spare the file because `other`
+    // references it by uncompressed hash.
+    let only_repo = FileFilter {
+        repo: Some(repo.clone()),
+        ..Default::default()
+    };
+    assert!(store.remove_files(&only_repo).unwrap().is_empty());
+
+    // Even after removing `repo`, the file is not unused while `other` needs it.
+    drop(store.remove_repo(&repo).unwrap());
+    let unused = FileFilter {
+        unused: true,
+        ..Default::default()
+    };
+    assert!(store.remove_files(&unused).unwrap().is_empty());
+    check_invariants(&store);
+}
+
+/// Startup cleans orphan catalog directories even when `repo.catalog IS NULL`.
+#[test]
+fn startup_cleans_orphan_catalogs_when_null() {
+    let (dir, store, repo) = open_with_repo();
+    let orphan = path(&store, "repos")
+        .join(repo.dir_name())
+        .join("catalog/1");
+    fs::create_dir_all(&orphan).unwrap();
+    fs::write(orphan.join("catalog.attrs"), b"orphan").unwrap();
+    drop(store);
+
+    let store = Store::open(dir.path(), true).unwrap();
+    assert_eq!(catalogs_on_disk(&store, &repo), 0);
+    check_invariants(&store);
+}
+
+/// Catalogs with packages from multiple publishers are rejected, and empty
+/// catalogs without `catalog.base.C` are accepted.
+#[test]
+fn several_publishers_and_empty_catalog() {
+    let (_dir, store, repo) = open_with_repo();
+    let (base, sig) = sign(r#"{"pub1":{"a":[{"version":"1"}]},"pub2":{"b":[{"version":"1"}]}}"#);
+    let (attrs_bytes, _) = sign(&format!(
+        r#"{{"created":null,"last-modified":null,"package-count":2,"package-version-count":2,"parts":{{"catalog.base.C":{{"signature-sha-1":"{sig}"}}}},"updates":{{}},"version":1}}"#
+    ));
+    let mut new = store
+        .new_catalog(&repo, written(&store, &attrs_bytes))
+        .unwrap()
+        .unwrap();
+    new.add(&"catalog.base.C".parse().unwrap(), written(&store, &base))
+        .unwrap();
+    let err = store.put_catalog(&current(&store, &repo), new).unwrap_err();
+    assert!(matches!(
+        err,
+        Error::Rejected(Rejection::SeveralPublishers(_, _))
+    ));
+
+    let (empty_attrs, _) = sign(
+        r#"{"created":null,"last-modified":null,"package-count":0,"package-version-count":0,"parts":{},"updates":{},"version":1}"#,
+    );
+    let new = store
+        .new_catalog(&repo, written(&store, &empty_attrs))
+        .unwrap()
+        .unwrap();
+    store.put_catalog(&current(&store, &repo), new).unwrap();
+    assert_eq!(attrs(&store, &repo).unwrap(), empty_attrs);
+    assert!(store.db().publisher(&repo).unwrap().is_none());
 }
 
 /// A file that another repository starts to use in the meantime is kept.

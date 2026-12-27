@@ -14,14 +14,14 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use ips_types::Fmri;
+use ips_types::{ContentHash, Digest, Fmri, HashAlgorithm, Hasher};
 
 use crate::error::AtPath;
-use crate::{Error, FileKey, RepoName, Result};
+use crate::{Error, FileKey, ManifestKey, RepoName, Result};
 
-pub use writer::{Budget, FileWriter};
+pub use writer::{Budget, FileWriter, StagedFile};
 
-const LAYOUT_VERSION: &str = "1\n";
+const LAYOUT_VERSION: &str = "2\n";
 
 /// The files of a state directory.
 ///
@@ -74,6 +74,9 @@ impl Disk {
             file.write_all(LAYOUT_VERSION.as_bytes()).at(&new)?;
             file.sync_all().at(&new)?;
             fs::rename(&new, &path).at(&path)?;
+            // Persist `layout` before creating subdirectories so a power loss
+            // cannot leave `tmp`/`files`/`repos` without `layout`.
+            sync_dir(&self.root)?;
         }
         remove(&self.tmp())?;
         for dir in [self.tmp(), self.files_dir(), self.repos_dir()] {
@@ -143,12 +146,19 @@ impl Disk {
     }
 }
 
-/// Manifests, which are identified by an FMRI with publisher and version
+/// Manifests, which are identified by an FMRI with publisher, version, and
+/// manifest SHA-1 so replacements never overwrite an existing file in place.
 impl Disk {
-    pub(crate) fn place_manifest(&self, temp: Temp, repo: &RepoName, fmri: &Fmri) -> Result<()> {
+    pub(crate) fn place_manifest(
+        &self,
+        temp: Temp,
+        repo: &RepoName,
+        fmri: &Fmri,
+        sha1: &ContentHash,
+    ) -> Result<()> {
         let relative = Path::new(&repo.dir_name())
             .join("manifests")
-            .join(manifest_path(fmri));
+            .join(manifest_path(fmri, sha1));
         temp.move_to(&self.repos_dir(), &relative)
     }
 
@@ -157,14 +167,18 @@ impl Disk {
         &self,
         repo: &RepoName,
         fmri: &Fmri,
+        sha1: &ContentHash,
         size: u64,
     ) -> Result<Option<File>> {
-        open_exact(&self.manifests_dir(repo).join(manifest_path(fmri)), size)
+        open_exact(
+            &self.manifests_dir(repo).join(manifest_path(fmri, sha1)),
+            size,
+        )
     }
 
     /// See [`remove_file`](Self::remove_file).
-    pub(crate) fn remove_manifest(&self, repo: &RepoName, fmri: &Fmri) {
-        remove_or_warn(&self.manifests_dir(repo).join(manifest_path(fmri)));
+    pub(crate) fn remove_manifest(&self, repo: &RepoName, fmri: &Fmri, sha1: &ContentHash) {
+        remove_or_warn(&self.manifests_dir(repo).join(manifest_path(fmri, sha1)));
     }
 
     /// Removes the manifests and catalogs of a repository.
@@ -173,7 +187,7 @@ impl Disk {
     }
 
     /// Lists everything in the places for manifests, in no useful order.
-    pub fn manifests(&self) -> Result<impl Iterator<Item = Result<DiskFile<(RepoName, Fmri)>>>> {
+    pub fn manifests(&self) -> Result<impl Iterator<Item = Result<DiskFile<ManifestKey>>>> {
         let repos = list(&self.repos_dir())?;
         Ok(repos.into_iter().flat_map(|repo_dir| {
             let name = repo_dir.file_name().and_then(|name| name.to_str());
@@ -181,8 +195,11 @@ impl Disk {
             let dir = repo_dir.join("manifests");
             walk(dir.clone()).map(move |entry| {
                 let (path, size) = entry?;
-                let fmri = path.strip_prefix(&dir).ok().and_then(parse_manifest_path);
-                let key = repo.clone().zip(fmri);
+                let parsed = path.strip_prefix(&dir).ok().and_then(parse_manifest_path);
+                let key = repo
+                    .clone()
+                    .zip(parsed)
+                    .map(|(repo, (fmri, sha1))| ManifestKey { repo, fmri, sha1 });
                 Ok(DiskFile { path, size, key })
             })
         }))
@@ -209,28 +226,58 @@ fn parse_file_path(path: &Path) -> Option<FileKey> {
     (file_path(&key) == path).then_some(key)
 }
 
-/// The file name is `publisher@stem@version`, percent-encoded. If that is too
-/// long, it is split into directories, whose names end in the otherwise unused
-/// character `+`.
-fn manifest_path(fmri: &Fmri) -> PathBuf {
+/// Maximum encoded `publisher@stem@version` length kept verbatim in manifest
+/// paths. Bounded so total paths stay well under illumos's 1024-byte `PATH_MAX`
+/// (at most two components: `180+` / `180+<40-hex>` = 403 bytes).
+const MAX_INLINE_MANIFEST_NAME: usize = 360;
+const MANIFEST_CHUNK: usize = 180;
+
+/// The relative path of a manifest inside `repos/<repo>/manifests/`.
+///
+/// Normal FMRIs use `publisher@stem@version+<sha1>`, split across at most two
+/// components using `+` (which never appears in percent-encoded FMRIs or
+/// publishers). Very long FMRIs fall back to `+<sha256(encoded)>+<sha1>` so
+/// paths never exceed `PATH_MAX`.
+fn manifest_path(fmri: &Fmri, sha1: &ContentHash) -> PathBuf {
     let publisher = fmri.publisher().unwrap_or_default();
-    let mut rest = &*format!("{publisher}@{}", fmri.to_url_segment());
-    let mut path = PathBuf::new();
-    while rest.len() > 200 {
-        let (head, tail) = rest.split_at(200);
-        path.push(format!("{head}+"));
-        rest = tail;
+    let encoded = format!("{publisher}@{}", fmri.to_url_segment());
+    if encoded.len() > MAX_INLINE_MANIFEST_NAME {
+        let mut hasher = Hasher::new(HashAlgorithm::Sha256);
+        hasher.update(encoded.as_bytes());
+        let fmri_hash = hasher.finish();
+        return PathBuf::from(format!("+{}+{sha1}", fmri_hash.value()));
     }
-    path.join(rest)
+    if encoded.len() > MANIFEST_CHUNK {
+        let (head, tail) = encoded.split_at(MANIFEST_CHUNK);
+        return [format!("{head}+"), format!("{tail}+{sha1}")]
+            .iter()
+            .collect();
+    }
+    PathBuf::from(format!("{encoded}+{sha1}"))
 }
 
-fn parse_manifest_path(path: &Path) -> Option<Fmri> {
-    let name = path.to_str()?.replace("+/", "");
-    let (publisher, segment) = name.split_once('@')?;
+fn parse_manifest_path(path: &Path) -> Option<(Option<Fmri>, ContentHash)> {
+    let text = path.to_str()?;
+    if let Some(rest) = text.strip_prefix('+') {
+        if rest.contains('/') {
+            return None;
+        }
+        let (fmri_hash, sha1) = rest.split_once('+')?;
+        let fmri_hash: ContentHash = fmri_hash.parse().ok()?;
+        Digest::new(HashAlgorithm::Sha256, fmri_hash).ok()?;
+        let sha1: ContentHash = sha1.parse().ok()?;
+        Digest::new(HashAlgorithm::Sha1, sha1.clone()).ok()?;
+        return Some((None, sha1));
+    }
+    let joined = text.replace("+/", "");
+    let (encoded, sha1) = joined.rsplit_once('+')?;
+    let sha1: ContentHash = sha1.parse().ok()?;
+    Digest::new(HashAlgorithm::Sha1, sha1.clone()).ok()?;
+    let (publisher, segment) = encoded.split_once('@')?;
     let fmri = Fmri::from_url_segment(segment).ok()?;
     let version = fmri.version()?.clone();
     let fmri = Fmri::new(Some(publisher), fmri.stem(), Some(version)).ok()?;
-    (manifest_path(&fmri) == path).then_some(fmri)
+    (manifest_path(&fmri, &sha1) == path).then_some((Some(fmri), sha1))
 }
 
 /// A temporary file or directory, deleted on drop unless it was moved.
@@ -413,26 +460,46 @@ mod tests {
 
     #[test]
     fn manifest_paths() {
+        let sha1: ContentHash = "ab".repeat(20).parse().unwrap();
+        let sha1_other: ContentHash = "cd".repeat(20).parse().unwrap();
+        let medium = "a/".repeat(60);
         let long = "a+/".repeat(300);
         let mut paths = Vec::new();
-        for fmri in [
-            "pkg://pub/a/b@1,5.11:20260101T000000Z".to_owned(),
-            format!("pkg://pub/{long}x@1,5.11"),
-            format!("pkg://pub/{long}y@1,5.11"),
-            format!(
-                "pkg://{}/a@1.{},5.11",
-                "p".repeat(300),
-                ["1"; 300].join(".")
+        for (fmri, inline) in [
+            ("pkg://pub/a/b@1,5.11:20260101T000000Z".to_owned(), true),
+            (format!("pkg://pub/{medium}x@1,5.11"), true),
+            (format!("pkg://pub/{long}x@1,5.11"), false),
+            (format!("pkg://pub/{long}y@1,5.11"), false),
+            (
+                format!(
+                    "pkg://{}/a@1.{},5.11",
+                    "p".repeat(300),
+                    ["1"; 300].join(".")
+                ),
+                false,
             ),
         ] {
             let fmri: Fmri = fmri.parse().unwrap();
-            let path = manifest_path(&fmri);
+            let path = manifest_path(&fmri, &sha1);
             assert!(path.iter().all(|component| component.len() <= 255));
-            assert_eq!(parse_manifest_path(&path), Some(fmri));
+            assert!(path.as_os_str().len() <= 450, "path too long: {path:?}");
+            let expected_fmri = inline.then_some(fmri.clone());
+            assert_eq!(
+                parse_manifest_path(&path),
+                Some((expected_fmri, sha1.clone()))
+            );
+            assert_ne!(path, manifest_path(&fmri, &sha1_other));
             paths.push(path);
         }
-        assert!(!paths[1].starts_with(&paths[2]) && paths[1] != paths[2]);
-        for path in ["x", "pub@a", "pub@a@1", "pub@a/b@1%2C5.11"] {
+        assert!(!paths[2].starts_with(&paths[3]) && paths[2] != paths[3]);
+        for path in [
+            "x",
+            "pub@a",
+            "pub@a@1",
+            "pub@a/b@1%2C5.11",
+            &format!("pub@a@1%2C5.11+{}", "z".repeat(40)),
+            "+short+ab",
+        ] {
             assert_eq!(parse_manifest_path(Path::new(path)), None, "{path}");
         }
     }

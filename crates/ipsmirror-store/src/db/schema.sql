@@ -104,7 +104,10 @@ WHERE CASE
     WHEN p.sha1 IS NOT NULL THEN p.sha1 = f.sha1
     WHEN p.sha256 IS NOT NULL THEN p.sha256 = f.sha256
     WHEN p.sha512t_256 IS NOT NULL THEN p.sha512t_256 = f.sha512t_256
-    WHEN p.content_sha1 IS NOT NULL THEN p.content_sha1 = f.content_sha1
-    WHEN p.content_sha256 IS NOT NULL THEN p.content_sha256 = f.content_sha256
-    ELSE p.content_sha512t_256 = f.content_sha512t_256
+    WHEN p.content_sha1 IS NOT NULL THEN
+        p.content_sha1 = f.content_sha1 OR f.content_sha1 IS NULL
+    WHEN p.content_sha256 IS NOT NULL THEN
+        p.content_sha256 = f.content_sha256 OR f.content_sha256 IS NULL
+    ELSE
+        p.content_sha512t_256 = f.content_sha512t_256 OR f.content_sha512t_256 IS NULL
 END;

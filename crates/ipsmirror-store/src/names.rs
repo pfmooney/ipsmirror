@@ -5,7 +5,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use ips_types::ContentHash;
+use ips_types::{ContentHash, Fmri};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("invalid repository name {0:?}")]
@@ -68,6 +68,15 @@ pub struct FileKey {
     /// The SHA-256 hash of the file itself, if there already was another file
     /// for this name when it was stored.
     pub variant: Option<ContentHash>,
+}
+
+/// Identifies a stored manifest on disk.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ManifestKey {
+    pub repo: RepoName,
+    /// Present unless the encoded FMRI exceeded the path budget and was hashed.
+    pub fmri: Option<Fmri>,
+    pub sha1: ContentHash,
 }
 
 #[cfg(test)]

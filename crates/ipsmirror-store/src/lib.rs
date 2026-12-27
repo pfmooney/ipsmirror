@@ -12,8 +12,8 @@
 //! tmp/                               incomplete files, removed when opening
 //! files/aa/bb/aabbcc...              package contents, as received
 //! files/aa/bb/aabbcc....<SHA-256>    the same content in other bytes
-//! repos/<repo>/catalog/<number>/     a catalog; the database knows which
-//! repos/<repo>/manifests/<package>   manifests
+//! repos/<repo>/catalog/<number>/          a catalog; the database knows which
+//! repos/<repo>/manifests/<package>+<sha1> manifests
 //! ```
 //!
 //! [`Disk`] handles the files and [`Database`] the records about them, both
@@ -32,7 +32,7 @@ mod verify;
 pub use db::{
     Database, FileFilter, FileId, FileInfo, RefreshState, Repo, RepoStatus, Repos, Sources, Status,
 };
-pub use disk::{Budget, Disk, DiskFile, FileWriter};
+pub use disk::{Budget, Disk, DiskFile, FileWriter, StagedFile};
 pub use error::{Error, Rejection, Result};
-pub use names::{FileKey, RepoName, RepoNameError};
-pub use store::{NewCatalog, Store, WantedFile};
+pub use names::{FileKey, ManifestKey, RepoName, RepoNameError};
+pub use store::{FileLookup, NewCatalog, Store, WantedFile};

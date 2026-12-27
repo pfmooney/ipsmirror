@@ -191,9 +191,9 @@ fn killed_at_every_point() {
             "replace manifest",
             &[
                 "manifest synced",
-                "old manifest row deleted",
                 "renamed",
                 "manifest in place",
+                "manifest switched",
             ],
         ),
     ] {

@@ -32,6 +32,14 @@ impl Budget {
     }
 }
 
+/// A completely written and synced temporary file whose descriptor has been
+/// closed. Deleted on drop unless passed to the store.
+#[derive(Debug)]
+pub struct StagedFile {
+    pub(crate) temp: Temp,
+    pub(crate) measured: Measured,
+}
+
 /// Anything being stored, from [`Store::new_file`](crate::Store::new_file).
 ///
 /// Data goes to a temporary file, which is deleted on drop unless the store has
@@ -43,6 +51,7 @@ pub struct FileWriter {
     file: File,
     meter: Meter,
     budget: Budget,
+    failed: bool,
     /// The `Last-Modified` header. If set, it becomes the modification time of
     /// the file.
     pub last_modified: Option<SystemTime>,
@@ -55,17 +64,39 @@ impl FileWriter {
             file,
             meter: Meter::new(),
             budget,
+            failed: false,
             last_modified: None,
         }
     }
 
-    /// Syncs the complete file, which is still to be verified.
-    pub(crate) fn finish(self) -> Result<(Temp, Measured)> {
-        if let Some(time) = self.last_modified {
-            self.file.set_modified(time).at(self.temp.path())?;
+    /// Syncs the complete file and closes its file descriptor, returning a
+    /// [`StagedFile`] ready to be verified and stored.
+    pub fn stage(self) -> Result<StagedFile> {
+        if self.failed {
+            return Err(io::Error::other("cannot finish file after write error"))
+                .at(self.temp.path());
+        }
+        if let Some(time) = self.last_modified
+            && let Err(error) = self.file.set_modified(time)
+        {
+            tracing::warn!(
+                path = %self.temp.path().display(),
+                error = &error as &dyn std::error::Error,
+                "cannot set modification time"
+            );
         }
         self.file.sync_all().at(self.temp.path())?;
-        Ok((self.temp, self.meter.finish()))
+        drop(self.file);
+        Ok(StagedFile {
+            temp: self.temp,
+            measured: self.meter.finish(),
+        })
+    }
+
+    /// Syncs the complete file, which is still to be verified.
+    pub(crate) fn finish(self) -> Result<(Temp, Measured)> {
+        let staged = self.stage()?;
+        Ok((staged.temp, staged.measured))
     }
 
     /// Opens the file for reading what was written so far, and what will be.
@@ -82,8 +113,14 @@ impl FileWriter {
 
 impl Write for FileWriter {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self.failed {
+            return Err(io::Error::other("previous write failed"));
+        }
         self.budget.take(data.len() as u64)?;
-        self.file.write_all(data)?;
+        if let Err(error) = self.file.write_all(data) {
+            self.failed = true;
+            return Err(error);
+        }
         self.meter.update(data);
         Ok(data.len())
     }

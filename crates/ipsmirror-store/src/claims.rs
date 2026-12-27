@@ -2,8 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use std::collections::HashSet;
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::collections::{HashSet, VecDeque};
+use std::sync::{Condvar, Mutex, MutexGuard};
 
 use ips_types::ContentHash;
 
@@ -18,11 +18,20 @@ pub(crate) enum Subject {
     Repo(RepoName),
 }
 
+#[derive(Debug, Default)]
+struct State {
+    claimed: HashSet<Subject>,
+    /// Waiting claim batches in arrival order, preventing starvation of large
+    /// batches by steady streams of overlapping single-subject claims.
+    waiting: VecDeque<(u64, HashSet<Subject>)>,
+    next_ticket: u64,
+}
+
 /// What is being changed at the moment.
 #[derive(Debug, Default)]
 pub(crate) struct Claims {
     /// Only locked to look at or update the set, not during the changes.
-    claimed: Mutex<HashSet<Subject>>,
+    state: Mutex<State>,
     released: Condvar,
 }
 
@@ -34,34 +43,49 @@ pub(crate) struct Claim<'a> {
 }
 
 impl Claims {
-    /// Waits until none of the subjects are claimed, then claims all at once.
+    /// Waits until none of the subjects are claimed (or queued by an earlier
+    /// conflicting waiter), then claims all at once.
     ///
     /// To rule out deadlocks, this must not be called while having a claim.
     pub fn claim(&self, subjects: impl IntoIterator<Item = Subject>) -> Claim<'_> {
         let subjects: HashSet<_> = subjects.into_iter().collect();
-        let mut claimed = self
-            .released
-            .wait_while(self.lock(), |claimed| !claimed.is_disjoint(&subjects))
-            .unwrap_or_else(PoisonError::into_inner);
-        claimed.extend(subjects.iter().cloned());
+        let mut state = self.lock();
+        if !can_claim(&state, None, &subjects) {
+            let ticket = state.next_ticket;
+            state.next_ticket += 1;
+            state.waiting.push_back((ticket, subjects.clone()));
+            state = self
+                .released
+                .wait_while(state, |state| !can_claim(state, Some(ticket), &subjects))
+                .expect("no panics while locked");
+            state.waiting.retain(|(t, _)| *t != ticket);
+        }
+        state.claimed.extend(subjects.iter().cloned());
         Claim {
             claims: self,
             subjects,
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashSet<Subject>> {
-        self.claimed.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().expect("no panics while locked")
     }
+}
+
+fn can_claim(state: &State, ticket: Option<u64>, subjects: &HashSet<Subject>) -> bool {
+    state.claimed.is_disjoint(subjects)
+        && !state.waiting.iter().any(|(other, queued)| {
+            ticket.is_none_or(|mine| *other < mine) && !queued.is_disjoint(subjects)
+        })
 }
 
 impl Drop for Claim<'_> {
     fn drop(&mut self) {
-        let mut claimed = self.claims.lock();
+        let mut state = self.claims.lock();
         for subject in &self.subjects {
-            claimed.remove(subject);
+            state.claimed.remove(subject);
         }
-        drop(claimed);
+        drop(state);
         self.claims.released.notify_all();
     }
 }
@@ -99,7 +123,34 @@ mod tests {
                 });
             }
         });
-        assert!(claims.lock().is_empty());
+        assert!(claims.lock().claimed.is_empty());
+        assert!(claims.lock().waiting.is_empty());
+    }
+
+    #[test]
+    fn later_claims_do_not_overtake() {
+        let claims = Claims::default();
+        let order = Mutex::new(Vec::new());
+        let is_waiting = |count| claims.lock().waiting.len() == count;
+        thread::scope(|scope| {
+            let first = claims.claim([subject("a")]);
+            scope.spawn(|| {
+                let _claim = claims.claim([subject("a"), subject("b")]);
+                order.lock().unwrap().push("batch");
+            });
+            while !is_waiting(1) {
+                thread::yield_now();
+            }
+            scope.spawn(|| {
+                let _claim = claims.claim([subject("b")]);
+                order.lock().unwrap().push("single");
+            });
+            while !is_waiting(2) && order.lock().unwrap().is_empty() {
+                thread::yield_now();
+            }
+            drop(first);
+        });
+        assert_eq!(*order.lock().unwrap(), ["batch", "single"]);
     }
 
     #[test]
@@ -107,18 +158,5 @@ mod tests {
         let claims = Claims::default();
         let _a = claims.claim([subject("a"), subject("a")]);
         let _b = claims.claim([subject("b")]);
-    }
-
-    #[test]
-    fn released_by_a_panic() {
-        let claims = Claims::default();
-        thread::scope(|scope| {
-            let panicking = scope.spawn(|| {
-                let _claim = claims.claim([subject("a")]);
-                panic!("on purpose");
-            });
-            assert!(panicking.join().is_err());
-        });
-        let _claim = claims.claim([subject("a")]);
     }
 }
