@@ -37,6 +37,9 @@ pub enum Error {
     /// No stored manifest of the repository has a usable hash for the file.
     #[error("nothing is known to verify {0} with")]
     Unverifiable(ContentHash),
+    /// They are no longer in the database, and thus not used anymore.
+    #[error("{0} files could not be deleted from disk, see the log of the server")]
+    NotDeleted(usize),
     #[error("{0} lacks a publisher or version")]
     IncompleteFmri(String),
     /// The data offered is not acceptable, which is the fault of its source.

@@ -278,6 +278,29 @@ fn failed_commits_leave_nothing() {
 }
 
 #[test]
+fn files_that_cannot_be_deleted() {
+    let (_dir, store) = open();
+    let payloads = [payload(b"a", b"a"), payload(b"b", b"b")];
+    let repo = add_repo(&store, "r", &payloads);
+    put_file(&store, &repo, &payloads[0], b"a").unwrap();
+    put_file(&store, &repo, &payloads[1], b"b").unwrap();
+    let paths: Vec<_> = store
+        .disk()
+        .files()
+        .map(|file| file.unwrap().path)
+        .collect();
+    // A link to itself, which not even root can follow.
+    let dir = paths[0].parent().unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    std::os::unix::fs::symlink(dir, dir).unwrap();
+
+    let error = store.remove_files(&list_files(&store)).unwrap_err();
+    assert!(matches!(error, Error::NotDeleted(1)));
+    assert!(list_files(&store).is_empty());
+    assert!(!paths[1].exists());
+}
+
+#[test]
 fn concurrent_use_of_one_file() {
     let (_dir, store) = open();
     let data = gzip(CONTENT, 6);

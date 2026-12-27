@@ -56,7 +56,9 @@ impl Disk {
             Ok(paths) => paths
                 .iter()
                 .filter(|path| number(path) != Some(current))
-                .for_each(|path| remove_or_warn(path)),
+                .for_each(|path| {
+                    remove_or_warn(path);
+                }),
             Err(error) => tracing::warn!(
                 error = &error as &dyn std::error::Error,
                 "cannot remove old catalogs"

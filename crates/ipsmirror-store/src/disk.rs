@@ -125,9 +125,9 @@ impl Disk {
     }
 
     /// To be used once nothing refers to the file, so that failing to remove
-    /// it does no harm.
-    pub(crate) fn remove_file(&self, key: &FileKey) {
-        remove_or_warn(&self.files_dir().join(file_path(key)));
+    /// it does no harm. Returns whether the file is gone.
+    pub(crate) fn remove_file(&self, key: &FileKey) -> bool {
+        remove_or_warn(&self.files_dir().join(file_path(key)))
     }
 
     /// Lists everything in the place for package contents, ordered by key.
@@ -334,13 +334,15 @@ fn remove(path: &Path) -> Result<()> {
 }
 
 /// For files that nothing refers to, so that leaving them is not an error.
-fn remove_or_warn(path: &Path) {
-    if let Err(error) = remove(path) {
+/// Returns whether the file is gone.
+fn remove_or_warn(path: &Path) -> bool {
+    let removed = remove(path).inspect_err(|error| {
         tracing::warn!(
-            error = &error as &dyn std::error::Error,
+            error = error as &dyn std::error::Error,
             "cannot remove unused file"
         );
-    }
+    });
+    removed.is_ok()
 }
 
 fn if_exists<T>(result: io::Result<T>) -> io::Result<Option<T>> {

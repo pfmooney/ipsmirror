@@ -126,7 +126,9 @@ impl Store {
         crash_point("file in place");
         self.db
             .insert_file(&key, &new.file, new.content.as_ref())
-            .inspect_err(|_| self.disk.remove_file(&key))
+            .inspect_err(|_| {
+                self.disk.remove_file(&key);
+            })
     }
 
     /// Opens a file that is as the stored manifests of the repository describe
@@ -157,29 +159,40 @@ impl Store {
     }
 
     /// Removes files. Those that no longer exist are ignored.
+    ///
+    /// Fails with [`Error::NotDeleted`] if some are left on disk, after trying
+    /// to remove all.
     pub fn remove_files(&self, files: &[FileInfo]) -> Result<()> {
         // In batches, so that others do not have to wait for too long.
+        let mut left = 0;
         for files in files.chunks(1000) {
             let names = files.iter().map(|file| file.key.name.clone());
             let _claim = self.claims.claim(names.map(Subject::File));
             let ids: Vec<_> = files.iter().map(|file| file.id).collect();
-            self.delete_files(&ids)?;
+            left += self.delete_files(&ids)?;
+        }
+        if left > 0 {
+            return Err(Error::NotDeleted(left));
         }
         Ok(())
     }
 
     /// Deletes rows, and the files of those that existed. As IDs are not
-    /// reused, this cannot affect files that were stored later.
+    /// reused, this cannot affect files that were stored later. Returns how many
+    /// files are left on disk.
     ///
     /// The names must be claimed.
-    fn delete_files(&self, ids: &[FileId]) -> Result<()> {
+    fn delete_files(&self, ids: &[FileId]) -> Result<usize> {
         let keys = self.db.delete_files(ids)?;
         crash_point("rows deleted");
+        let mut left = 0;
         for key in keys {
-            self.disk.remove_file(&key);
+            if !self.disk.remove_file(&key) {
+                left += 1;
+            }
             crash_point("unlinked");
         }
-        Ok(())
+        Ok(left)
     }
 
     /// What a file can be verified with.
