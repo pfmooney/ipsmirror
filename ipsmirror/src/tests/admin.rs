@@ -263,6 +263,10 @@ async fn pruning() {
     let output = admin.ok("prune --repo a --min-size 11").await;
     assert_eq!(output, "removed 1 files, 2000 bytes\n");
     assert_eq!(admin.file_sizes(), [10, 30, 40]);
+
+    // Pre-1970 cutoff (30000d ago) serializes cleanly without failing on SystemTime.
+    let output = admin.ok("prune --published-before 30000d --dry-run").await;
+    assert_eq!(output, "would remove 0 files, 0 bytes\n");
 }
 
 #[tokio::test]
@@ -315,13 +319,27 @@ async fn socket() {
     admin.ok("status").await;
     let permissions = fs::metadata(&dir).unwrap().permissions();
     assert_eq!(permissions.mode() & 0o777, 0o700);
+    let sock_perms = fs::metadata(dir.join("socket")).unwrap().permissions();
+    assert_eq!(sock_perms.mode() & 0o777, 0o600);
 
+    // Symlinked admin directory must be rejected by `admin::bind`.
+    let sym_state = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(target.path(), sym_state.path().join("admin")).unwrap();
+    assert!(admin::bind(sym_state.path()).is_err());
+
+    struct RestorePermissions<'a>(&'a Path, fs::Permissions);
+    impl Drop for RestorePermissions<'_> {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(self.0, self.1.clone());
+        }
+    }
+    let _restore = RestorePermissions(&dir, permissions);
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
     // This does not stop root.
     if fs::read_dir(&dir).is_err() {
         admin.fails("status", "only the user of the server").await;
     }
-    fs::set_permissions(&dir, permissions).unwrap();
 }
 
 #[tokio::test]
@@ -414,4 +432,12 @@ async fn failed_refresh() {
     admin.ok(&format!("repo add a {}", broken.url)).await;
     admin.fails("refresh a", "`offline` setting").await;
     assert!(admin.ok("status").await.contains("last check:    never"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn server_that_does_not_respond() {
+    let state = tempfile::tempdir().unwrap();
+    let _listener = admin::bind(state.path()).unwrap();
+    let error = run(state.path(), "status").await.unwrap_err();
+    assert!(error.contains("does not respond"), "{error}");
 }

@@ -19,13 +19,14 @@ ipsmirror-fetch = { path = "crates/ipsmirror-fetch" }
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "tracing"] }
 bytes = "1"
-clap = { version = "4.6", default-features = false, features = ["derive", "error-context", "help", "std", "usage"] }
+clap = { version = "4.6", default-features = false, features = ["derive", "error-context", "help", "std", "suggestions", "usage"] }
 flate2 = "1.1"
 futures-util = { version = "0.3", default-features = false }
 httpdate = "1"
 hyper = { version = "1", default-features = false }
 hyper-util = { version = "0.1", default-features = false }
 percent-encoding = "2.3"
+# Without gzip, deflate, brotli and zstd, as files must arrive unchanged.
 reqwest = { version = "0.13", default-features = false }
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
 serde = { version = "1", features = ["derive"] }
@@ -40,6 +41,15 @@ tokio-util = "0.7"
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
+
+# A panic is a bug that may leave anything in an unknown state. The store copes
+# with being killed, and the server is to be restarted by its supervisor. Tests
+# are always built to unwind.
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

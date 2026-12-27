@@ -15,6 +15,7 @@ mod server;
 #[cfg(test)]
 mod tests;
 
+use std::fs;
 use std::io::{self, Write};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -24,8 +25,9 @@ use anyhow::Context;
 use clap::Parser;
 use ipsmirror_store::Store;
 use tokio::net::TcpListener;
-use tokio::runtime::Runtime;
+use tokio::runtime::{Builder, Runtime};
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::watch;
 
 use cli::{Cli, Command};
 use config::Config;
@@ -42,22 +44,30 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> anyhow::Result<()> {
-    let config = Config::read(&cli.config)?;
-    let runtime = Runtime::new()?;
-    let result = runtime.block_on(async {
-        match cli.command {
-            Command::Serve => serve(config).await,
-            Command::Admin(command) => {
-                let output = command.run(&config.state_dir).await?;
-                io::stdout()
-                    .write_all(output.as_bytes())
-                    .context("cannot write output")
+    match cli.command {
+        Command::Serve => {
+            let mut config = Config::read(&cli.config)?;
+            if let Some(state_dir) = cli.state_dir {
+                config.state_dir = state_dir;
             }
+            let runtime = Runtime::new()?;
+            let result = runtime.block_on(serve(config));
+            // Blocking calls cannot be cancelled. The store copes with being killed.
+            runtime.shutdown_timeout(Duration::from_secs(1));
+            result
         }
-    });
-    // Blocking calls cannot be cancelled. The store copes with being killed.
-    runtime.shutdown_timeout(Duration::from_secs(1));
-    result
+        Command::Admin(command) => {
+            let state_dir = match cli.state_dir {
+                Some(state_dir) => state_dir,
+                None => Config::read(&cli.config)?.state_dir,
+            };
+            let runtime = Builder::new_current_thread().enable_all().build()?;
+            let output = runtime.block_on(command.run(&state_dir))?;
+            io::stdout()
+                .write_all(output.as_bytes())
+                .context("cannot write output")
+        }
+    }
 }
 
 async fn serve(config: Config) -> anyhow::Result<()> {
@@ -68,7 +78,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
 
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
-    let shutdown = async move {
+    let mut next_signal = async || {
         tokio::select! {
             _ = interrupt.recv() => {}
             _ = terminate.recv() => {}
@@ -77,12 +87,41 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     let listener = TcpListener::bind(config.listen)
         .await
         .with_context(|| format!("cannot listen on {}", config.listen))?;
-    tracing::info!(address = %config.listen, "listening");
-    let admin_listener = admin::bind(&config.state_dir)?;
+    let address = listener.local_addr()?;
+    let state_dir = config.state_dir.clone();
+    let admin_listener = admin::bind(&state_dir)?;
     let mirror = Arc::new(Mirror::new(Arc::new(store), config).await?);
-    tokio::select! {
-        result = server::run(mirror.clone(), listener, shutdown) => result?,
-        _ = axum::serve(admin_listener, admin::router(mirror)) => {}
-    }
-    Ok(())
+    tracing::info!(%address, "listening");
+
+    // Set by a signal, or when one of the servers fails, to stop the others.
+    let stop = watch::Sender::new(false);
+    let stopping = || {
+        let mut stop = stop.subscribe();
+        async move {
+            let _ = stop.wait_for(|stop| *stop).await;
+        }
+    };
+    let clients = async {
+        let result = server::run(mirror.clone(), listener, stopping()).await;
+        stop.send_replace(true);
+        result.context("cannot serve clients")
+    };
+    let admins = async {
+        let result = admin::run(mirror.clone(), admin_listener, stopping()).await;
+        stop.send_replace(true);
+        result.context("cannot serve admin commands")
+    };
+    let signals = async {
+        next_signal().await;
+        stop.send_replace(true);
+        next_signal().await;
+        tracing::warn!("second signal, not waiting for requests to finish");
+    };
+    let result = tokio::select! {
+        (clients, admins) = async { tokio::join!(clients, admins) } => clients.and(admins),
+        () = signals => Ok(()),
+    };
+    // No other server can have replaced it, as `mirror` keeps the store open.
+    let _ = fs::remove_file(admin::socket_path(&state_dir));
+    result
 }

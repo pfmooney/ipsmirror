@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 
-use anyhow::Context;
+use anyhow::{Context, ensure};
 use serde::Deserialize;
 
 /// Settings of the server itself. Repositories are in the database.
@@ -45,7 +45,26 @@ impl Config {
     pub fn read(path: &Path) -> anyhow::Result<Self> {
         let text = fs::read_to_string(path)
             .with_context(|| format!("cannot read configuration {}", path.display()))?;
-        toml::from_str(&text).with_context(|| format!("invalid configuration {}", path.display()))
+        let config: Self = toml::from_str(&text)
+            .with_context(|| format!("invalid configuration {}", path.display()))?;
+        config
+            .validate()
+            .with_context(|| format!("invalid configuration {}", path.display()))?;
+        Ok(config)
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        ensure!(
+            !self.state_dir.as_os_str().is_empty(),
+            "`state_dir` must not be empty"
+        );
+        ensure!(
+            self.max_requests >= self.max_requests_per_source,
+            "`max_requests` ({}) must be at least `max_requests_per_source` ({})",
+            self.max_requests,
+            self.max_requests_per_source
+        );
+        Ok(())
     }
 }
 
@@ -98,13 +117,18 @@ mod tests {
             ("state_dir = \"/state\"\n", "`listen`"),
             ("listen = \"nowhere\"\n", "socket address"),
             ("colour = 1\n", "`colour`"),
+            ("listen = \"[::1]:8080\"\nstate_dir = \"\"\n", "`state_dir`"),
+            (
+                "listen = \"[::1]:8080\"\nstate_dir = \"/state\"\nmax_requests = 4\n",
+                "`max_requests`",
+            ),
         ] {
             let error = format!("{:#}", read(text).unwrap_err());
             assert!(error.contains(expected), "{error}");
         }
         for setting in ["refresh_timeout", "refresh_cooldown"] {
             let text = format!(
-                "listen = \"[::1]:0\"\nstate_dir = \"\"\n{setting} = {}",
+                "listen = \"[::1]:0\"\nstate_dir = \"/state\"\n{setting} = {}",
                 i64::MAX
             );
             let error = format!("{:#}", read(&text).unwrap_err());

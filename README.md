@@ -10,7 +10,8 @@ It has not been tested on illumos or with a real `pkg` client yet: see
 
 ## Quick start
 
-Building needs Rust 1.92 or later, and a C compiler:
+Building needs Rust 1.92 or later and a C compiler (for SQLite and the TLS
+library):
 
 ```sh
 cargo build --release

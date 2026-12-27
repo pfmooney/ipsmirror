@@ -7,7 +7,7 @@
 use std::fmt::Write;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, bail};
 use axum::body::{Body, to_bytes};
@@ -19,9 +19,14 @@ use hyper_util::rt::TokioIo;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::net::UnixStream;
+use tokio::time::timeout;
 
 use crate::admin::socket_path;
 use crate::api::{PruneRequest, Repo, Status, Usage};
+
+/// For commands that change nothing. Others can take long, and must not look as
+/// if they had been cancelled.
+const READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Caching mirror server for IPS package repositories
 #[derive(Debug, Parser)]
@@ -35,6 +40,10 @@ pub struct Cli {
         default_value = "/etc/ipsmirror.toml"
     )]
     pub config: PathBuf,
+    /// State directory, instead of the one in the configuration file. Admin
+    /// commands then do not read that file
+    #[arg(long, global = true, value_name = "DIR")]
+    pub state_dir: Option<PathBuf>,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -93,23 +102,23 @@ impl AdminCommand {
                 call::<()>(socket, "/repo/remove", &name).await?;
             }
             Self::Repo(RepoCommand::List) => {
-                let repos: Vec<Repo> = call(socket, "/repo/list", &()).await?;
+                let repos: Vec<Repo> = read(socket, "/repo/list", &()).await?;
                 return Ok(repos.iter().map(repo_line).collect());
             }
             Self::Refresh { name } => {
                 call::<()>(socket, "/refresh", &name).await?;
             }
             Self::Status => {
-                let status = call(socket, "/status", &()).await?;
+                let status = read(socket, "/status", &()).await?;
                 return Ok(status_text(&status)?);
             }
             Self::Prune(request) => {
-                let Usage { count, bytes } = call(socket, "/prune", &request).await?;
-                let done = if request.dry_run {
-                    "would remove"
+                let (done, usage) = if request.dry_run {
+                    ("would remove", read(socket, "/prune", &request).await?)
                 } else {
-                    "removed"
+                    ("removed", call(socket, "/prune", &request).await?)
                 };
+                let Usage { count, bytes } = usage;
                 return Ok(format!("{done} {count} files, {bytes} bytes\n"));
             }
         }
@@ -148,17 +157,31 @@ fn status_text(status: &Status) -> Result<String, std::fmt::Error> {
 }
 
 fn human_size(bytes: u64) -> String {
-    let mut size = bytes as f64;
-    let mut units = ["KiB", "MiB", "GiB"].iter();
-    let mut unit = "bytes";
-    while size >= 1024.0
+    if bytes < 1024 {
+        return format!("{bytes} bytes");
+    }
+    let mut size = bytes as f64 / 1024.0;
+    let mut units = ["MiB", "GiB", "TiB"].iter();
+    let mut unit = "KiB";
+    // Promote before rounding to 1 decimal place so e.g. 1_048_575 formats as
+    // "1.0 MiB" instead of "1024.0 KiB".
+    while size >= 1023.95
         && let Some(next) = units.next()
     {
         size /= 1024.0;
         unit = next;
     }
-    let decimals = if unit == "bytes" { 0 } else { 1 };
-    format!("{size:.decimals$} {unit}")
+    format!("{size:.1} {unit}")
+}
+
+/// Like [`call`], but gives up if the server does not respond.
+async fn read<Reply: DeserializeOwned>(
+    socket: &Path,
+    path: &str,
+    request: &impl Serialize,
+) -> anyhow::Result<Reply> {
+    let reply = timeout(READ_TIMEOUT, call(socket, path, request)).await;
+    reply.with_context(|| format!("the server does not respond ({})", socket.display()))?
 }
 
 /// Makes a request to the running server.
@@ -191,7 +214,26 @@ async fn call<Reply: DeserializeOwned>(
         .await
         .context("lost the connection to the server, which may still complete the operation")?;
     if !status.is_success() {
-        bail!("{}", String::from_utf8_lossy(&body));
+        let message = String::from_utf8_lossy(&body);
+        if message.trim().is_empty() {
+            bail!("server returned HTTP {status}");
+        }
+        bail!("{message}");
     }
     serde_json::from_slice(&body).context("unexpected answer from the server")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn human_size_boundaries() {
+        assert_eq!(human_size(0), "0 bytes");
+        assert_eq!(human_size(1023), "1023 bytes");
+        assert_eq!(human_size(1024), "1.0 KiB");
+        assert_eq!(human_size(1_048_575), "1.0 MiB");
+        assert_eq!(human_size(1_048_576), "1.0 MiB");
+        assert_eq!(human_size(1 << 40), "1.0 TiB");
+    }
 }

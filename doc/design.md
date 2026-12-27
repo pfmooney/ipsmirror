@@ -114,6 +114,9 @@ metadata operations reach it instead of the upstream repository.
 - Each repo has an ID that is never reused, and a revision that changes with its
   sources. Metadata is only stored while both are the same as when it was
   requested, so nothing from a removed repo or former source is kept.
+- A new manifest or catalog is stored beside the old one. The database switches
+  to it in one transaction, and only then the old files are removed. Manifests
+  have their SHA-1 hash in the file name for this.
 - If a file is missing or the wrong size when requested, its row is dropped and
   the file is fetched again.
 - Disk paths identify the repo, package and hash (including variants), so
@@ -141,6 +144,8 @@ streamed to the client while it is stored.
   source supports it, otherwise over a pool of reused HTTP/1.1 connections.
   HTTP/1.1 pipelining is not used. The HTTP library does not support it, and one
   slow response would hold up all those behind it.
+- Mirrors may lack files. One that does so several times in a row, or refuses
+  requests, is avoided for a while like one that fails.
 
 ## Unreachable sources
 
@@ -154,7 +159,9 @@ must not pass such delays on.
 - The cost of finding out that a source is down is paid once. From then on no
   client request waits for it: the last good catalog is served at once, and files
   come from other sources or fail immediately. A background task probes the source
-  regularly until it answers again.
+  regularly until it answers again. As it may answer nothing but that, it comes
+  after working sources until a backoff is over. Only then does a client have to
+  wait again, which happens at growing intervals of up to an hour.
 - With the `offline` setting, no source is contacted at all.
 
 The catalog still lists all packages, as it cannot be changed. Installing one
@@ -168,8 +175,8 @@ Authenticated REST could be added later with another listener and an auth layer.
 
 The socket is in the state directory, below a directory that only the user running
 the server can enter. The subcommands find it through the configuration file of the
-server. One left by an earlier run is replaced, which is safe as the database is
-already locked at that point.
+server, or by `--state-dir`. One left by an earlier run is replaced, which is safe
+as the database is already locked at that point.
 
 Repos, with the URLs of their main source and mirrors, are kept in the database
 and managed with admin commands (add, change, remove, list), which take effect
@@ -197,6 +204,16 @@ a dry-run mode. Files also used by packages outside the selection are kept.
 Each file is checked again in the transaction that removes it. If some cannot be
 deleted from disk, the error says how many of those removed are left.
 Manifests are not pruned, as those in the catalog would be fetched again.
+
+## Failures
+
+A panic ends the process (`panic = "abort"`), and SMF or another supervisor starts
+it again. Nothing tries to go on after one: it is a bug, and the store has to cope
+with being killed anyway. A signal lets requests finish for a limited time, and a
+second one ends the server at once.
+
+Error messages do not contain their cause, but have it as their source. Whoever
+shows an error adds the causes, so that each appears once.
 
 ## Technology
 
