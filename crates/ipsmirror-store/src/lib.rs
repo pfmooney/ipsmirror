@@ -35,4 +35,4 @@ pub use db::{
 pub use disk::{Budget, Disk, DiskFile, FileWriter, StagedFile};
 pub use error::{Error, Rejection, Result};
 pub use names::{FileKey, ManifestKey, RepoName, RepoNameError};
-pub use store::{FileLookup, NewCatalog, Store, WantedFile};
+pub use store::{NewCatalog, Store, WantedFile};

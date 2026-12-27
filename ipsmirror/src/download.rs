@@ -10,9 +10,8 @@ use std::os::unix::fs::FileExt as _;
 use std::sync::Arc;
 
 use futures_util::{Stream, stream};
-use ips_types::ContentHash;
 use ipsmirror_fetch::{Error as FetchError, Priority, Request, Response, Size};
-use ipsmirror_store::{Budget, Error as StoreError, FileWriter};
+use ipsmirror_store::{Budget, Error as StoreError, FileWriter, WantedFile};
 use tokio::sync::watch;
 
 use crate::mirror::{LiveRepo, Progress, blocking};
@@ -67,27 +66,24 @@ impl Attempt {
 impl LiveRepo {
     /// Fetches and stores a file, from one source after the other until one has
     /// sent the right content.
-    #[tracing::instrument(skip_all, fields(repo = %self.repo.name(), %name))]
+    #[tracing::instrument(skip_all, fields(repo = %self.repo.name(), name = %wanted.name()))]
     pub(crate) async fn download(
         self: &Arc<Self>,
-        name: &ContentHash,
+        wanted: &Arc<WantedFile>,
         progress: &watch::Sender<Progress>,
     ) -> anyhow::Result<()> {
-        let look_up = {
-            let name = name.clone();
-            move |live: &Self| match live.store.find_file(live.repo.name(), &name)? {
-                Some(_) => Ok(None),
-                None => live.store.wanted_file(live.repo.name(), &name).map(Some),
-            }
+        // Another task may have stored it since the client's lookup.
+        let find = {
+            let wanted = wanted.clone();
+            move |live: &Self| live.store.find_file(&wanted)
         };
-        let Some(wanted) = self.blocking(look_up).await? else {
+        if self.blocking(find).await?.is_some() {
             return Ok(());
-        };
-        let wanted = Arc::new(wanted);
+        }
         let size = wanted.exact_size();
         let max_size = wanted.max_size().unwrap_or(MAX_FILE);
         let mut fetch = self.request(
-            Request::File(name.clone()),
+            Request::File(wanted.name().clone()),
             Priority::Client,
             size.map_or(Size::AtMost(max_size), Size::Exactly),
         )?;

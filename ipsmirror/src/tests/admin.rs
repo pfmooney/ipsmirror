@@ -194,7 +194,7 @@ fn add_package(store: &Store, repo: &RepoName, fmri: &str, size: usize) {
             written(store, manifest.as_bytes(), 0),
         )
         .unwrap();
-    let wanted = store.wanted_file(repo, &hash).unwrap();
+    let wanted = store.wanted_file(repo, &hash).unwrap().unwrap();
     store
         .commit_file(&wanted, written(store, &content, 0))
         .unwrap();

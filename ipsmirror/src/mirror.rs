@@ -20,13 +20,13 @@ use anyhow::{Context, bail, ensure};
 use axum::http::{HeaderValue, StatusCode};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use ips_catalog::Package;
-use ips_types::ContentHash;
 use ipsmirror_fetch::{
     Client, Error as FetchError, Fetch, Priority, Request, Response, Size, SourceConfig, Upstream,
     parse_source_url,
 };
 use ipsmirror_store::{
     Budget, Error as StoreError, FileWriter, Rejection, Repo, RepoName, Repos, Sources, Store,
+    WantedFile,
 };
 use tokio::sync::{Semaphore, watch};
 use tokio::task::{JoinHandle, spawn_blocking};
@@ -270,7 +270,8 @@ pub struct LiveRepo {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Item {
     Manifest(Package),
-    File(ContentHash),
+    /// Requests only share a download while the manifests say the same about it.
+    File(Arc<WantedFile>),
 }
 
 /// How far a task has got with an [`Item`].
@@ -341,7 +342,7 @@ impl LiveRepo {
     ) -> Progress {
         let result = match item {
             Item::Manifest(package) => self.fetch_manifest(package, Priority::Client).await,
-            Item::File(name) => self.download(name, progress).await,
+            Item::File(wanted) => self.download(wanted, progress).await,
         };
         match result {
             Ok(()) => Progress::Stored,
@@ -406,10 +407,7 @@ fn is_refusal(error: &anyhow::Error) -> bool {
     error
         .downcast_ref()
         .is_some_and(|error: &FetchError| error.is_refusal())
-        || matches!(
-            error.downcast_ref(),
-            Some(StoreError::Unverifiable(_) | StoreError::UnknownRepo(_))
-        )
+        || matches!(error.downcast_ref(), Some(StoreError::UnknownRepo(_)))
 }
 
 /// Catalogs

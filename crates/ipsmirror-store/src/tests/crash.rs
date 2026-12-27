@@ -135,7 +135,7 @@ fn act(store: &Store, action: &str) -> Result<()> {
     match action {
         "write file" => {
             let payload = payload(b"x", b"x");
-            let wanted = store.wanted_file(&repo, &payload.name)?;
+            let wanted = store.wanted_file(&repo, &payload.name)?.unwrap();
             let writer = written(store, b"x");
             reached("file written");
             store.commit_file(&wanted, writer)

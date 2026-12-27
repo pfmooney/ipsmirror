@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 use std::str::Utf8Error;
 
 use ips_catalog::{CatalogError, SignatureError};
-use ips_types::ContentHash;
 
 use crate::RepoName;
 
@@ -37,9 +36,6 @@ pub enum Error {
     RepoChanged(RepoName),
     #[error("repository {0} already exists")]
     RepoExists(RepoName),
-    /// No stored manifest of the repository has a usable hash for the file.
-    #[error("nothing is known to verify {0} with")]
-    Unverifiable(ContentHash),
     /// They are no longer in the database, and thus not used anymore.
     #[error("{left} of {removed} removed files are left on disk, see the log of the server")]
     NotDeleted { left: usize, removed: usize },

@@ -25,7 +25,7 @@ use axum::serve::ListenerExt;
 use futures_util::TryStreamExt;
 use ips_types::Fmri;
 use ipsmirror_fetch::Error as FetchError;
-use ipsmirror_store::{Error, FileLookup};
+use ipsmirror_store::Error;
 use serde_json::{Map, json};
 use socket2::{SockRef, TcpKeepalive};
 use tokio::net::TcpListener;
@@ -257,13 +257,15 @@ fn answer(
                 return without_catalog();
             }
         }
-        Endpoint::File(name) => match store.lookup_file(repo, name)? {
-            FileLookup::Found(file) => (file, FILE),
-            FileLookup::Missing => {
-                return Ok(Answer::Fetch(live.clone(), Item::File(name.clone())));
-            }
-            FileLookup::Unknown => return Ok(Answer::NotFound),
-        },
+        Endpoint::File(name) => {
+            let Some(wanted) = store.wanted_file(repo, name)? else {
+                return Ok(Answer::NotFound);
+            };
+            let Some(file) = store.find_file(&wanted)? else {
+                return Ok(Answer::Fetch(live.clone(), Item::File(wanted.into())));
+            };
+            (file, FILE)
+        }
         Endpoint::Search(path) => {
             let query = uri.query().map(|query| format!("?{query}"));
             let query = format!("{path}{}", query.unwrap_or_default());

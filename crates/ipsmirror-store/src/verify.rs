@@ -22,7 +22,7 @@ pub(crate) const ATTRS: &str = "catalog.attrs";
 const BASE: &str = "catalog.base.C";
 
 /// The hashes of one piece of data, as far as they are known.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub(crate) struct Digests {
     pub sha1: Option<ContentHash>,
     pub sha256: Option<ContentHash>,
@@ -133,7 +133,7 @@ impl Measured {
 }
 
 /// What is known about some data before it was received.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Expected {
     pub size: Option<u64>,
     pub digests: Digests,
@@ -146,7 +146,7 @@ impl Expected {
 }
 
 /// What a manifest says about a file.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Requirement {
     /// The file as transferred. Clients insist on these hashes if there are
     /// any.

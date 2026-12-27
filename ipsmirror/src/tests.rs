@@ -114,7 +114,7 @@ fn fill(store: &Store, repo: &RepoName) {
         )
         .unwrap();
     let name = FILE_PATH.rsplit('/').next().unwrap().parse().unwrap();
-    let wanted = store.wanted_file(repo, &name).unwrap();
+    let wanted = store.wanted_file(repo, &name).unwrap().unwrap();
     let writer = written(store, FILE, MODIFIED_SECONDS);
     store.commit_file(&wanted, writer).unwrap();
 }

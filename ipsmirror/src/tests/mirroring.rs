@@ -18,6 +18,7 @@ use tokio::time::{sleep, timeout};
 
 use self::fake::{FakeServer, Reply, skip};
 use super::*;
+use crate::mirror::{Item, Progress};
 
 pub const ATTRS: &str = "catalog/1/catalog.attrs";
 const SMALL: &[u8] = b"a small file";
@@ -422,6 +423,70 @@ async fn download_continues_without_clients() {
     until(|| server.has_file(MEDIUM)).await;
     assert_eq!(finish(late, start).await, Outcome::complete(MEDIUM));
     assert_eq!(requests(&main).len(), 1);
+}
+
+/// A package is signed again, and its file compressed again, during a download.
+#[tokio::test]
+async fn file_changes_during_a_download() {
+    let (old, new) = (MEDIUM, &[b'y'; 90_000][..]);
+    let path = file_path(SMALL);
+    let fill = |store: &Store, file: &[u8]| {
+        let fmri = "pkg://omnios/a@1,5.11:20260101T000000Z";
+        let (hash, chash) = (sha1(SMALL), sha1(file));
+        let manifest =
+            format!("set name=pkg.fmri value={fmri}\nfile {hash} chash={chash} path=x\n");
+        let digest = sha1(manifest.as_bytes());
+        let version = json!({"version": "1,5.11:20260101T000000Z", "signature-sha-1": digest});
+        let base = sign(json!({"omnios": {"a": [version]}}));
+        let repo = REPO.parse().unwrap();
+        put_catalog(store, &repo, &base, MODIFIED_SECONDS);
+        let package = store.db().missing_manifests(&repo).unwrap().remove(0);
+        let writer = written(store, manifest.as_bytes(), MODIFIED_SECONDS);
+        let repo = store.db().repo(&repo).unwrap();
+        store.put_manifest(&repo, &package, writer).unwrap();
+    };
+    let has_new = Arc::new(AtomicBool::new(false));
+    let main = FakeServer::start_paused({
+        let has_new = has_new.clone();
+        move |_| {
+            Reply::ok(if has_new.load(Ordering::Relaxed) {
+                new
+            } else {
+                old
+            })
+            .slow(0, 0)
+        }
+    })
+    .await;
+    let sources = sources(&main.url, &[]);
+    let (_state, server) = start_with("", &sources, |store| fill(store, old)).await;
+
+    let mut first = server.open(&path).await;
+    main.reply(3);
+    let mut start = vec![0; 40_000];
+    first.read_exact(&mut start).await.unwrap();
+
+    fill(server.store(), new);
+    has_new.store(true, Ordering::Relaxed);
+    let repo = REPO.parse().unwrap();
+    let wanted = server
+        .store()
+        .wanted_file(&repo, &sha1(SMALL).parse().unwrap());
+    let later = [server.spawn_get(&path).await, server.spawn_get(&path).await];
+    until(|| requests(&main).len() == 2).await;
+    settle().await;
+    main.reply(100);
+    assert_eq!(finish(first, start).await, Outcome::complete(old));
+    for client in later {
+        assert_eq!(client.await.unwrap(), Outcome::complete(new));
+    }
+
+    // The same for one that has looked before the file was stored.
+    let live = server.mirror.repos()[&repo].clone();
+    let mut progress = live.fetch(Item::File(wanted.unwrap().unwrap().into()));
+    let stored = progress.wait_for(|progress| matches!(progress, Progress::Stored));
+    assert!(stored.await.is_ok());
+    assert_eq!(requests(&main).len(), 2);
 }
 
 #[tokio::test]

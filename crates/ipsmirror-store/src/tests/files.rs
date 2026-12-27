@@ -42,7 +42,7 @@ fn readable_while_written() {
     let data = gzip(CONTENT, 6);
     let payload = payload(CONTENT, &data);
     let repo = add_repo(&store, "r", std::slice::from_ref(&payload));
-    let wanted = store.wanted_file(&repo, &payload.name).unwrap();
+    let wanted = store.wanted_file(&repo, &payload.name).unwrap().unwrap();
     let budget = Budget::new(data.len() as u64);
     let mut writer = store.new_file(&budget).unwrap();
     let mut reader = writer.reader().unwrap();
@@ -132,7 +132,10 @@ fn expected_sizes() {
     ] {
         let payloads: Vec<_> = sizes.iter().map(|size| sized(*size)).collect();
         let repo = add_repo(&store, name, &payloads);
-        let wanted = store.wanted_file(&repo, &payloads[0].name).unwrap();
+        let wanted = store
+            .wanted_file(&repo, &payloads[0].name)
+            .unwrap()
+            .unwrap();
         assert_eq!(
             (wanted.exact_size(), wanted.max_size()),
             (exact, max),
@@ -199,8 +202,8 @@ fn long_names() {
         ..plain_payload(CONTENT)
     };
     let repo = add_repo(&store, "r", std::slice::from_ref(&payload));
-    let error = put_file(&store, &repo, &payload, &data).unwrap_err();
-    assert!(matches!(error, Error::Unverifiable(name) if name == payload.name));
+    let wanted = store.wanted_file(&repo, &payload.name).unwrap();
+    assert!(wanted.is_none());
 
     payload.uncompressed.push(sha256);
     let repo = add_repo(&store, "usable", std::slice::from_ref(&payload));
@@ -368,26 +371,4 @@ fn file_replaced_during_lookup() {
     assert_eq!(find_file(&store, &in_a, &a), None);
     assert_eq!(find_file(&store, &in_b, &b).unwrap(), b"b");
     check_invariants(&store);
-}
-
-#[test]
-fn lookup_file_distinguishes_unknown_and_missing() {
-    let (_dir, store) = open();
-    let data = gzip(CONTENT, 6);
-    let known = payload(CONTENT, &data);
-    let unknown = sha1(b"not in any manifest").value().clone();
-    let repo = add_repo(&store, "r", std::slice::from_ref(&known));
-    assert!(matches!(
-        store.lookup_file(&repo, &unknown).unwrap(),
-        FileLookup::Unknown
-    ));
-    assert!(matches!(
-        store.lookup_file(&repo, &known.name).unwrap(),
-        FileLookup::Missing
-    ));
-    put_file(&store, &repo, &known, &data).unwrap();
-    assert!(matches!(
-        store.lookup_file(&repo, &known.name).unwrap(),
-        FileLookup::Found(_)
-    ));
 }

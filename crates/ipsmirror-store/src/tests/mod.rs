@@ -61,12 +61,13 @@ fn plain_payload(content: &[u8]) -> Payload {
 }
 
 fn put_file(store: &Store, repo: &RepoName, payload: &Payload, data: &[u8]) -> Result<()> {
-    let wanted = store.wanted_file(repo, &payload.name)?;
+    let wanted = store.wanted_file(repo, &payload.name)?.unwrap();
     store.commit_file(&wanted, written(store, data))
 }
 
 fn find_file(store: &Store, repo: &RepoName, payload: &Payload) -> Option<Vec<u8>> {
-    store.find_file(repo, &payload.name).unwrap().map(read)
+    let wanted = store.wanted_file(repo, &payload.name).unwrap().unwrap();
+    store.find_file(&wanted).unwrap().map(read)
 }
 
 fn read(mut file: File) -> Vec<u8> {

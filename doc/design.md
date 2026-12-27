@@ -130,8 +130,9 @@ Tracks latency, throughput and errors per source. Package files come from the
 source that is expected to deliver them first, the main source and mirrors alike,
 and others are tried if it fails. The expected time is the latency plus the time
 to transfer a file of that size, so latency decides for small files, and
-throughput for large ones. Duplicate requests are combined, and content is
-streamed to the client while it is stored.
+throughput for large ones. Duplicate requests are combined, unless the manifests
+have changed what they say about the file. Content is streamed to the client while
+it is stored.
 
 - A response counts for or against its source once the store has verified the
   content, so one that is complete but wrong is a failure. Local problems, or a

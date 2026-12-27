@@ -21,17 +21,6 @@ use crate::{
     Repo, RepoName, Repos, Result, Sources, StagedFile,
 };
 
-/// Result of looking up a package content file for a repository.
-#[derive(Debug)]
-pub enum FileLookup {
-    /// Stored on disk and ready to serve.
-    Found(File),
-    /// Referenced by a stored manifest with usable hashes, but not yet stored.
-    Missing,
-    /// Not referenced by any stored manifest of the repository with usable hashes.
-    Unknown,
-}
-
 /// The state of the server: files on disk, and the database about them.
 ///
 /// A file is in place before it gets a database row, and loses the row before
@@ -119,17 +108,19 @@ impl Store {
     /// Looks up what a file has to be like, according to the stored manifests of
     /// the repository. If they disagree, any of them will do.
     ///
-    /// Without a manifest that has a usable hash for it, this fails with
-    /// [`Error::Unverifiable`].
-    pub fn wanted_file(&self, repo: &RepoName, name: &ContentHash) -> Result<WantedFile> {
-        let requirements = self.requirements(repo, name)?;
-        if requirements.is_empty() {
-            return Err(Error::Unverifiable(name.clone()));
+    /// Returns `None` without a manifest that has a usable hash for it.
+    pub fn wanted_file(&self, repo: &RepoName, name: &ContentHash) -> Result<Option<WantedFile>> {
+        let mut requirements = self.db.requirements(repo, name)?;
+        requirements.retain(Requirement::is_verifiable);
+        if !self.check_sha2 {
+            requirements
+                .iter_mut()
+                .for_each(Requirement::drop_extra_sha2);
         }
-        Ok(WantedFile {
+        Ok((!requirements.is_empty()).then(|| WantedFile {
             name: name.clone(),
             requirements,
-        })
+        }))
     }
 
     /// Verifies a completely written file, and makes it available.
@@ -169,18 +160,15 @@ impl Store {
             })
     }
 
-    /// Looks up a file for a repository, distinguishing between a stored file,
-    /// a known-but-unstored file, and an unknown/unverifiable hash.
+    /// Opens a stored file. If the manifests disagree about it, the latest
+    /// package is preferred.
     ///
-    /// The returned file stays readable if it is removed from the store meanwhile.
-    pub fn lookup_file(&self, repo: &RepoName, name: &ContentHash) -> Result<FileLookup> {
-        let requirements = self.requirements(repo, name)?;
-        if requirements.is_empty() {
-            return Ok(FileLookup::Unknown);
-        }
+    /// The file stays readable if it is removed from the store meanwhile.
+    pub fn find_file(&self, wanted: &WantedFile) -> Result<Option<File>> {
+        let WantedFile { name, requirements } = wanted;
         let stored = self.db.files_named(name)?;
         let mut damaged = HashSet::new();
-        for requirement in &requirements {
+        for requirement in requirements {
             for row in &stored {
                 if damaged.contains(&row.id)
                     || !requirement.accepts(&row.file, row.content.as_ref())
@@ -191,7 +179,7 @@ impl Store {
                 if let Some(file) = self.disk.open_file(&row.key, row.file.size)? {
                     // If the row is gone, this may be another file already.
                     if self.db.file_accessed(row.id) {
-                        return Ok(FileLookup::Found(file));
+                        return Ok(Some(file));
                     }
                 } else {
                     damaged.insert(row.id);
@@ -202,18 +190,7 @@ impl Store {
                 }
             }
         }
-        Ok(FileLookup::Missing)
-    }
-
-    /// Opens a file that is as the stored manifests of the repository describe
-    /// it. If they disagree, the latest package is preferred.
-    ///
-    /// The file stays readable if it is removed from the store meanwhile.
-    pub fn find_file(&self, repo: &RepoName, name: &ContentHash) -> Result<Option<File>> {
-        match self.lookup_file(repo, name)? {
-            FileLookup::Found(file) => Ok(Some(file)),
-            FileLookup::Missing | FileLookup::Unknown => Ok(None),
-        }
+        Ok(None)
     }
 
     /// Removes the files that meet the filter, and returns them. One that no
@@ -260,18 +237,6 @@ impl Store {
             crash_point("unlinked");
         }
         left
-    }
-
-    /// What a file can be verified with.
-    fn requirements(&self, repo: &RepoName, name: &ContentHash) -> Result<Vec<Requirement>> {
-        let mut requirements = self.db.requirements(repo, name)?;
-        requirements.retain(Requirement::is_verifiable);
-        if !self.check_sha2 {
-            requirements
-                .iter_mut()
-                .for_each(Requirement::drop_extra_sha2);
-        }
-        Ok(requirements)
     }
 }
 
@@ -445,14 +410,18 @@ impl Store {
     }
 }
 
-/// What is known about a package file that is to be stored.
-#[derive(Debug)]
+/// What a package file has to be like, from [`Store::wanted_file`].
+#[derive(Debug, PartialEq, Eq, Hash)]
 pub struct WantedFile {
     name: ContentHash,
     requirements: Vec<Requirement>,
 }
 
 impl WantedFile {
+    pub fn name(&self) -> &ContentHash {
+        &self.name
+    }
+
     /// The size that the file must have, if the manifests agree on one.
     pub fn exact_size(&self) -> Option<u64> {
         let (first, others) = self.requirements.split_first()?;
