@@ -1,7 +1,7 @@
 # ipsmirror design
 
 Goals and background are in [TOP.md](TOP.md). This records the design decisions
-made for the first release, and the milestones to get there.
+made for the first release. What is left to do is in [status.md](status.md).
 
 ## Client-facing behaviour
 
@@ -224,26 +224,3 @@ Manifests are not pruned, as those in the catalog would be fetched again.
 Kinds of tests that a crate does not have are disabled in its `Cargo.toml`
 (`test = false`, `doctest = false`). As `cargo test` silently skips those, enable
 them in the same change that adds the first such test.
-
-## Milestones
-
-1. Documentation and workspace
-2. Parsing crates, tested against real repository samples
-3. Store: schema, atomic commits, crash tests, listing of files and rows
-4. Fetch engine, tested against slow, failing and corrupt sources
-5. Server endpoints
-6. Admin operations: managing repos, status, refresh, prune
-7. End-to-end run, then a check with a real `pkg` client on illumos
-
-## Later
-
-- `reconcile` admin command, safe while serving: finds orphan files, rows with
-  missing files, and size mismatches, with an option to rehash contents.
-  Reports by default; a repair mode adopts valid orphans, removes bad ones, and
-  clears stale rows.
-- Removing the manifests of packages that are no longer in a repo's catalog
-- Local search
-- Fetching chosen packages completely in advance, for use while offline
-- Read-ahead of a package's files when one of them is requested
-- Automatic pruning policies
-- Authenticated REST admin
