@@ -25,7 +25,10 @@ pub enum Error {
     NotAStateDirectory(PathBuf),
     #[error("unknown state directory layout {0:?}")]
     UnknownLayout(String),
-    #[error("unknown database schema version {0}")]
+    #[error(
+        "the state directory is from another version of ipsmirror (database schema {0}) and \
+         cannot be used; start with a new one and add the repositories again"
+    )]
     UnknownSchema(i64),
     #[error("unknown repository {0}")]
     UnknownRepo(RepoName),
@@ -66,8 +69,8 @@ pub enum Rejection {
         file: String,
         source: SignatureError,
     },
-    #[error("catalog part {0} is missing")]
-    MissingPart(String),
+    #[error("catalog file {0} is missing")]
+    MissingFile(String),
     #[error("{0} is not listed in catalog.attrs")]
     UnlistedFile(String),
 }

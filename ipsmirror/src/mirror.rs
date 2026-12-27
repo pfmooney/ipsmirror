@@ -90,7 +90,7 @@ impl Mirror {
         let mut live = lock(&self.live);
         // It is newer if the repository has changed again since the lookup.
         if let Some(live) = live.get(name)
-            && live.repo.version >= repo.version
+            && live.repo.version() >= repo.version()
         {
             return Ok(live.clone());
         }
@@ -104,11 +104,11 @@ impl Mirror {
             url: url.clone(),
             max_requests: self.config.max_requests_per_source,
         };
-        let mirrors: Vec<_> = repo.sources.mirrors.iter().map(config).collect();
+        let mirrors: Vec<_> = repo.sources().mirrors.iter().map(config).collect();
         let upstream = self.client.as_ref().and_then(|client| {
-            Upstream::new(client.clone(), &config(&repo.sources.main), &mirrors)
+            Upstream::new(client.clone(), &config(&repo.sources().main), &mirrors)
                 .inspect_err(
-                    |error| tracing::error!(repo = %repo.name, %error, "cannot use sources"),
+                    |error| tracing::error!(repo = %repo.name(), %error, "cannot use sources"),
                 )
                 .ok()
         });
@@ -148,7 +148,7 @@ impl Mirror {
         ensure!(
             !live.is_main_down(),
             "main source {} is down, and is used again once it responds",
-            live.repo.sources.main
+            live.repo.sources().main
         );
         let mut check = live.check_catalog(true);
         // Waiting only fails if the task has panicked.
@@ -264,7 +264,7 @@ impl LiveRepo {
                 // This is expected for each request while the sources are down.
                 if !matches!(error.downcast_ref(), Some(FetchError::NoSource(_))) {
                     let error = format_args!("{error:#}");
-                    tracing::warn!(repo = %self.repo.name, %error, "cannot fetch for client");
+                    tracing::warn!(repo = %self.repo.name(), %error, "cannot fetch for client");
                 }
                 Progress::Failed
             }
@@ -402,7 +402,7 @@ impl LiveRepo {
 
     async fn record_check(self: &Arc<Self>, outcome: Outcome) {
         if let Err(error) = &outcome {
-            tracing::warn!(repo = %self.repo.name, error, "cannot refresh catalog");
+            tracing::warn!(repo = %self.repo.name(), error, "cannot refresh catalog");
         }
         let recorded = self.blocking(move |live| {
             let result = outcome.as_ref().map(|_| ()).map_err(String::as_str);
@@ -412,7 +412,7 @@ impl LiveRepo {
             Ok(()) | Err(StoreError::RepoChanged(_)) => {}
             Err(error) => {
                 let error = &error as &dyn std::error::Error;
-                tracing::error!(repo = %self.repo.name, error, "cannot save refresh state");
+                tracing::error!(repo = %self.repo.name(), error, "cannot save refresh state");
             }
         }
     }
@@ -436,7 +436,7 @@ impl LiveRepo {
         let (response, attrs) = self.save(&mut fetch, response, &budget).await?;
         let last_modified = response.last_modified();
         let new = self.blocking(move |live| {
-            let new = live.store.new_catalog(&live.repo.name, attrs);
+            let new = live.store.new_catalog(live.repo.name(), attrs);
             judge(response, new)
         });
         let Some(mut catalog) = new.await? else {
@@ -462,12 +462,12 @@ impl LiveRepo {
             live.store.put_catalog(&live.repo, catalog)
         });
         stored.await?;
-        tracing::info!(repo = %self.repo.name, "catalog updated");
+        tracing::info!(repo = %self.repo.name(), "catalog updated");
         Ok(last_modified)
     }
 
     fn has_catalog(&self) -> Result<bool, StoreError> {
-        let attrs = self.store.find_catalog_file(&self.repo.name, ATTRS)?;
+        let attrs = self.store.find_catalog_file(self.repo.name(), ATTRS)?;
         Ok(attrs.is_some())
     }
 
@@ -484,12 +484,12 @@ impl LiveRepo {
         if self.is_main_down() {
             return;
         }
-        let missing = self.blocking(|live| live.store.db().missing_manifests(&live.repo.name));
+        let missing = self.blocking(|live| live.store.db().missing_manifests(live.repo.name()));
         let missing = match missing.await {
             Ok(missing) => missing,
             Err(error) => {
                 let error = &error as &dyn std::error::Error;
-                tracing::warn!(repo = %self.repo.name, error, "cannot list missing manifests");
+                tracing::warn!(repo = %self.repo.name(), error, "cannot list missing manifests");
                 return;
             }
         };
@@ -514,9 +514,9 @@ impl LiveRepo {
         }
         if let Some(error) = last_error {
             let error = format_args!("{error:#}");
-            tracing::warn!(repo = %self.repo.name, count, failures, %error, "cannot fetch all manifests");
+            tracing::warn!(repo = %self.repo.name(), count, failures, %error, "cannot fetch all manifests");
         } else if count > 0 {
-            tracing::info!(repo = %self.repo.name, count, "fetched manifests");
+            tracing::info!(repo = %self.repo.name(), count, "fetched manifests");
         }
     }
 
@@ -527,7 +527,7 @@ impl LiveRepo {
         priority: Priority,
     ) -> anyhow::Result<()> {
         let fmri = package.fmri.clone();
-        let stored = self.blocking(move |live| live.store.find_manifest(&live.repo.name, &fmri));
+        let stored = self.blocking(move |live| live.store.find_manifest(live.repo.name(), &fmri));
         if stored.await?.is_some() {
             return Ok(());
         }

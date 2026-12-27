@@ -201,7 +201,7 @@ impl Catalog {
 
     fn put_as(&self, store: &Store, repo: &Repo) -> Result<()> {
         // Nothing is left to do if it is the current one.
-        if let Some(mut new) = store.new_catalog(&repo.name, written(store, &self.attrs))? {
+        if let Some(mut new) = store.new_catalog(repo.name(), written(store, &self.attrs))? {
             new.add(
                 &"catalog.base.C".parse().unwrap(),
                 written(store, &self.base),
@@ -322,11 +322,13 @@ fn unknown_versions() {
     assert!(matches!(error, Error::UnknownLayout(version) if version == "2"));
 
     fs::write(&layout, known).unwrap();
-    let conn = Connection::open(dir.path().join("state.db")).unwrap();
-    conn.pragma_update(None, "user_version", 2).unwrap();
-    drop(conn);
-    let error = Store::open(dir.path(), true).unwrap_err();
-    assert!(matches!(error, Error::UnknownSchema(2)));
+    for version in [1, 3] {
+        let conn = Connection::open(dir.path().join("state.db")).unwrap();
+        conn.pragma_update(None, "user_version", version).unwrap();
+        drop(conn);
+        let error = Store::open(dir.path(), true).unwrap_err();
+        assert!(matches!(error, Error::UnknownSchema(found) if found == version));
+    }
 }
 
 #[test]

@@ -14,11 +14,11 @@ use crate::db::ManifestRow;
 use crate::disk::{Temp, crash_point};
 use crate::error::AtPath;
 use crate::verify::{
-    ATTRS, BASE, Measured, Requirement, check_attrs, check_catalog_file, check_file, check_manifest,
+    ATTRS, Measured, Requirement, check_attrs, check_catalog_file, check_file, check_manifest,
 };
 use crate::{
-    Budget, Database, Disk, Error, FileId, FileInfo, FileKey, FileWriter, Rejection, Repo,
-    RepoName, Result,
+    Budget, Database, Disk, Error, FileFilter, FileId, FileInfo, FileKey, FileWriter, Rejection,
+    Repo, RepoName, Result,
 };
 
 /// The state of the server: files on disk, and the database about them.
@@ -128,7 +128,7 @@ impl Store {
                     None => Ok(()),
                 };
             }
-            self.delete_files(&[same.id])?;
+            self.remove_damaged(same.id)?;
         }
 
         let is_taken = others.iter().any(|other| other.key.variant.is_none());
@@ -165,48 +165,55 @@ impl Store {
                 } else {
                     tracing::warn!(%name, "stored file is gone or damaged");
                     let _claim = self.claims.claim([Subject::File(name.clone())]);
-                    self.delete_files(&[row.id])?;
+                    self.remove_damaged(row.id)?;
                 }
             }
         }
         Ok(None)
     }
 
-    /// Removes files. Those that no longer exist are ignored.
+    /// Removes the files that meet the filter, and returns them. One that no
+    /// longer does when its turn comes is kept.
     ///
     /// Fails with [`Error::NotDeleted`] if some are left on disk, after trying
     /// to remove all.
-    pub fn remove_files(&self, files: &[FileInfo]) -> Result<()> {
+    pub fn remove_files(&self, filter: &FileFilter) -> Result<Vec<FileInfo>> {
+        let (mut removed, mut left) = (Vec::new(), 0);
         // In batches, so that others do not have to wait for too long.
-        let mut left = 0;
-        for files in files.chunks(1000) {
+        for files in self.db.list_files(filter)?.chunks(1000) {
+            crash_point("files selected");
             let names = files.iter().map(|file| file.key.name.clone());
             let _claim = self.claims.claim(names.map(Subject::File));
             let ids: Vec<_> = files.iter().map(|file| file.id).collect();
-            left += self.delete_files(&ids)?;
+            let deleted = self.db.delete_files(&ids, filter)?;
+            left += self.unlink_files(&deleted);
+            removed.extend(deleted);
         }
         if left > 0 {
             return Err(Error::NotDeleted(left));
         }
+        Ok(removed)
+    }
+
+    /// Removes a file that turned out to be damaged. As IDs are not reused, this
+    /// cannot affect one that was stored later. The name must be claimed.
+    fn remove_damaged(&self, id: FileId) -> Result<()> {
+        let deleted = self.db.delete_files(&[id], &FileFilter::default())?;
+        self.unlink_files(&deleted);
         Ok(())
     }
 
-    /// Deletes rows, and the files of those that existed. As IDs are not
-    /// reused, this cannot affect files that were stored later. Returns how many
-    /// files are left on disk.
-    ///
-    /// The names must be claimed.
-    fn delete_files(&self, ids: &[FileId]) -> Result<usize> {
-        let keys = self.db.delete_files(ids)?;
+    /// Deletes files that have lost their rows. Returns how many are left.
+    fn unlink_files(&self, files: &[FileInfo]) -> usize {
         crash_point("rows deleted");
         let mut left = 0;
-        for key in keys {
-            if !self.disk.remove_file(&key) {
+        for file in files {
+            if !self.disk.remove_file(&file.key) {
                 left += 1;
             }
             crash_point("unlinked");
         }
-        Ok(left)
+        left
     }
 
     /// What a file can be verified with.
@@ -227,7 +234,8 @@ impl Store {
     /// Verifies and stores a manifest, replacing an older one of the package.
     ///
     /// It must have the digest listed in the catalog. If there is none, the
-    /// manifest itself must name the package.
+    /// manifest itself must name the package. If the catalog has changed, and
+    /// lists another digest by now, this does nothing.
     pub fn put_manifest(&self, repo: &Repo, package: &Package, writer: FileWriter) -> Result<()> {
         let fmri = &package.fmri;
         if fmri.publisher().is_none() || fmri.version().is_none() {
@@ -236,14 +244,20 @@ impl Store {
         let (temp, file) = writer.finish()?;
         crash_point("manifest synced");
 
-        let name = &repo.name;
+        let name = repo.name();
         let _claim = self.claims.claim([Subject::Repo(name.clone())]);
         self.db.check_repo(repo)?;
         // Due to the claim, only one per repository is in memory at a time.
         let manifest = check_manifest(package, &temp.read()?, &file.digests)?;
+        let sha1 = file.digests.sha1.as_ref();
+        let listed = self.db.catalog_package(name, fmri)?;
+        let digest = listed.and_then(|package| package.manifest_digest);
+        if digest.is_some_and(|digest| Some(digest.value()) != sha1) {
+            return Ok(());
+        }
         // Replacing it with the same would make its files unknown meanwhile.
         if let Some(row) = self.db.manifest(name, fmri)?
-            && Some(&row.sha1) == file.digests.sha1.as_ref()
+            && Some(&row.sha1) == sha1
             && self.disk.open_manifest(name, fmri, row.size)?.is_some()
         {
             return Ok(());
@@ -336,21 +350,17 @@ impl Store {
         }))
     }
 
-    /// Replaces the current catalog with a new one, which must have all parts.
-    /// Update logs can be missing, and are then not available to clients.
+    /// Replaces the current catalog with a new one, to which all files must
+    /// have been added.
     pub fn put_catalog(&self, repo: &Repo, catalog: NewCatalog) -> Result<()> {
-        let is_part = |name: &&CatalogFile| name.as_str().starts_with("catalog.");
-        if let Some(part) = catalog.missing().find(is_part) {
-            return Err(Rejection::MissingPart(part.to_string()).into());
-        }
-        if !catalog.sizes.contains_key(BASE) {
-            return Err(Rejection::MissingPart(BASE.to_owned()).into());
+        if let Some(name) = catalog.missing().next() {
+            return Err(Rejection::MissingFile(name.to_string()).into());
         }
 
-        let name = &repo.name;
+        let name = repo.name();
         let _claim = self.claims.claim([Subject::Repo(name.clone())]);
-        self.db.check_repo(repo)?;
-        let number = self.disk.place_catalog(catalog.dir, name)?;
+        let current = self.db.check_repo(repo)?;
+        let number = self.disk.place_catalog(catalog.dir, name, current)?;
         crash_point("catalog in place");
         self.db
             .replace_catalog(repo, number, &catalog.sizes, &catalog.packages)
@@ -381,8 +391,8 @@ impl WantedFile {
 
     /// The largest size that any manifest allows, if all of them have one.
     pub fn max_size(&self) -> Option<u64> {
-        let sizes: Option<Vec<u64>> = self.requirements.iter().map(|r| r.file.size).collect();
-        sizes?.into_iter().max()
+        let mut requirements = self.requirements.iter();
+        requirements.try_fold(0, |max: u64, r| Some(max.max(r.file.size?)))
     }
 }
 

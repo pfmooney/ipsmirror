@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use ips_types::ContentHash;
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, Row, params};
 
 use super::{Database, FileId, now, parsed, parsed_option};
 use crate::verify::{Digests, Measured};
@@ -90,19 +90,6 @@ impl Database {
                 true
             }
         }
-    }
-
-    /// Deletes those of the files that exist, and returns their keys.
-    pub(crate) fn delete_files(&self, ids: &[FileId]) -> Result<Vec<FileKey>> {
-        self.durable_transaction(|tx| {
-            let mut delete =
-                tx.prepare_cached("DELETE FROM file WHERE id = ? RETURNING name, variant")?;
-            let mut keys = Vec::new();
-            for id in ids {
-                keys.extend(delete.query_row([id.0], file_key).optional()?);
-            }
-            Ok(keys)
-        })
     }
 }
 

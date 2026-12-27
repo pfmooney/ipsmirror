@@ -72,18 +72,17 @@ impl LiveRepo {
         name: &ContentHash,
         progress: &watch::Sender<Progress>,
     ) -> anyhow::Result<()> {
-        let find = {
-            let name = name.clone();
-            move |live: &Self| live.store.find_file(&live.repo.name, &name)
-        };
-        if self.blocking(find).await?.is_some() {
-            return Ok(());
-        }
         let look_up = {
             let name = name.clone();
-            move |live: &Self| live.store.wanted_file(&live.repo.name, &name)
+            move |live: &Self| match live.store.find_file(live.repo.name(), &name)? {
+                Some(_) => Ok(None),
+                None => live.store.wanted_file(live.repo.name(), &name).map(Some),
+            }
         };
-        let wanted = Arc::new(self.blocking(look_up).await?);
+        let Some(wanted) = self.blocking(look_up).await? else {
+            return Ok(());
+        };
+        let wanted = Arc::new(wanted);
         let size = wanted.exact_size();
         let max_size = wanted.max_size().unwrap_or(MAX_FILE);
         let mut fetch = self.request(

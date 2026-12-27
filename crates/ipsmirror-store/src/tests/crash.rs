@@ -102,8 +102,14 @@ fn put_content(store: &Store, i: usize, level: u32) {
     put_file(store, &repo("a/b"), &plain_payload(&content), &data).unwrap();
 }
 
+/// What the manifest of `OLD` has after "replace manifest". As the catalog
+/// lists it from the start, the one before is outdated.
+fn replacement() -> Payload {
+    payload(b"y", b"y")
+}
+
 fn old_catalog() -> Catalog {
-    Catalog::new(&[package(OLD, b"")])
+    Catalog::new(&[package(OLD, &manifest(OLD, &[replacement()]))])
 }
 
 fn new_catalog() -> Catalog {
@@ -138,13 +144,22 @@ fn act(store: &Store, action: &str) -> Result<()> {
             put_content(store, 1, 1);
             Ok(())
         }
-        "remove files" => store.remove_files(&list_files(store)),
+        "remove files" => store.remove_files(&FileFilter::default()).map(|_| ()),
         "replace manifest" => {
             // Of the same size as the old one, so that only the hash differs.
-            put_package(store, &repo, OLD, &[payload(b"y", b"y")]);
+            put_package(store, &repo, OLD, &[replacement()]);
             Ok(())
         }
         "replace catalog" => new_catalog().put(store, &repo),
+        "replace lost catalog" => {
+            let new = new_catalog();
+            let attrs = written(store, &new.attrs);
+            let mut catalog = store.new_catalog(&repo, attrs)?.unwrap();
+            let name = "catalog.base.C".parse().unwrap();
+            catalog.add(&name, written(store, &new.base))?;
+            fs::remove_dir_all(path(store, "repos/a%2Fb/catalog")).unwrap();
+            store.put_catalog(&store.db().repo(&repo)?, catalog)
+        }
         "remove repo" => store.remove_repo(&repo),
         _ => unreachable!("{action}"),
     }
@@ -209,6 +224,14 @@ fn killed_while_replacing_a_catalog() {
     }
 }
 
+/// The new files have the same names and sizes as the lost ones, which the
+/// database still refers to.
+#[test]
+fn killed_while_replacing_a_lost_catalog() {
+    let (_dir, store) = crash("replace lost catalog", "catalog in place");
+    assert_eq!(attrs(&store, &repo("a/b")), None);
+}
+
 #[test]
 fn killed_while_removing_a_repo() {
     let (_dir, store) = crash("remove repo", "rows deleted");
@@ -226,8 +249,10 @@ fn churn(store: &Store) {
         for i in 0..10 {
             put_content(store, i, 1 + round % 9);
         }
-        let files = list_files(store);
-        let half: Vec<_> = files.into_iter().step_by(2).collect();
+        let half = FileFilter {
+            min_size: Some(list_files(store)[5].size),
+            ..FileFilter::default()
+        };
         store.remove_files(&half).unwrap();
         new_catalog().put(store, &repo("a/b")).unwrap();
         report("round");

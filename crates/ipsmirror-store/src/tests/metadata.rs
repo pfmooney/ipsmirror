@@ -36,7 +36,7 @@ fn repo_sources() {
     assert!(matches!(error, Error::UnknownRepo(_)));
     assert_eq!(store.db().repos().unwrap()[&repo], old);
 
-    let catalog = Catalog::new(&[package(A1, b"")]);
+    let catalog = Catalog::new(&[package(A1, &manifest(A1, &[]))]);
     catalog.put(&store, &repo).unwrap();
     put_package(&store, &repo, A1, &[]);
     store.db().set_sources(&repo, &new).unwrap();
@@ -137,7 +137,7 @@ fn rejects_invalid_catalogs() {
     };
     assert!(matches!(
         put(&[]),
-        Err(Error::Rejected(Rejection::MissingPart(_)))
+        Err(Error::Rejected(Rejection::MissingFile(_)))
     ));
     let error = put(&["catalog.base.C", "catalog.other.C"]);
     assert!(matches!(
@@ -214,6 +214,12 @@ fn manifest_life_cycle() {
         .put_manifest(&current(&store, &repo), &new, written(&store, &new_text))
         .unwrap();
     assert_eq!(read(find().unwrap()), new_text);
+    // The download of the old one took longer.
+    store
+        .put_manifest(&current(&store, &repo), &old, written(&store, &text))
+        .unwrap();
+    assert_eq!(read(find().unwrap()), new_text);
+    assert!(missing().is_empty());
 
     // What vanishes from the catalog stays available.
     Catalog::new(&[]).put(&store, &repo).unwrap();
@@ -254,6 +260,17 @@ fn rejects_wrong_manifests() {
     ));
     assert!(matches!(put(unlisted(A2), &text), Rejection::WrongPackage));
     assert!(matches!(put(unlisted(A1), b""), Rejection::WrongPackage));
+    let other = manifest(&A1.replace("pub", "other"), &[]);
+    assert!(matches!(put(unlisted(A1), &other), Rejection::WrongPackage));
+    assert_eq!(manifest_rows(&store), []);
+    // Old ones do not name a publisher. With a digest, the catalog decides.
+    let nameless = manifest(&A1.replace("//pub", ""), &[]);
+    for (package, text) in [(unlisted(A1), &nameless), (package(A1, &other), &other)] {
+        let writer = written(&store, text);
+        store
+            .put_manifest(&current(&store, &repo), &package, writer)
+            .unwrap();
+    }
     store
         .put_manifest(
             &current(&store, &repo),
@@ -487,9 +504,8 @@ fn removal() {
         unused: true,
         ..Default::default()
     };
-    let files = store.db().list_files(&unused).unwrap();
-    store.remove_files(&files).unwrap();
-    store.remove_files(&files).unwrap();
+    assert_eq!(store.remove_files(&unused).unwrap().len(), 4);
+    assert_eq!(store.remove_files(&unused).unwrap().len(), 0);
     assert_eq!(select(&store, FileFilter::default()), [3, 6]);
     assert_eq!(store.disk().files().count(), 2);
 
@@ -535,14 +551,14 @@ fn outdated_repos() {
             change_at_point(index);
             check(put(&repos[0]));
             repos.insert(0, current(&store, &name));
-            assert!(repos[0].version > repos[1].version);
+            assert!(repos[0].version() > repos[1].version());
         }
     }
-    assert_eq!(repos[0].sources, sources("http://new", &[]));
+    assert_eq!(*repos[0].sources(), sources("http://new", &[]));
 
     store.remove_repo(&name).unwrap();
     let new = current(&store, &add_empty_repo(&store, name.as_str()));
-    assert!(new.version > repos[0].version);
+    assert!(new.version() > repos[0].version());
     for repo in repos {
         check(put_catalog(&repo));
         check(put_manifest(&repo));
@@ -551,6 +567,32 @@ fn outdated_repos() {
     let state = store.db().refresh_state(&name).unwrap();
     assert_eq!(state, RefreshState::default());
     put_catalog(&new).unwrap();
+}
+
+/// A file that another repository starts to use in the meantime is kept.
+#[test]
+fn file_reused_during_removal() {
+    let (_dir, store, repo) = open_with_repo();
+    let store = Rc::new(store);
+    let payloads = [payload(b"a", b"a"), payload(b"bb", b"bb")];
+    put_package(&store, &repo, A1, &payloads);
+    put_file(&store, &repo, &payloads[0], b"a").unwrap();
+    put_file(&store, &repo, &payloads[1], b"bb").unwrap();
+    at_next_point({
+        let (store, payload) = (store.clone(), payloads[0].clone());
+        move || drop(add_repo(&store, "other", &[payload]))
+    });
+    let filter = FileFilter {
+        repo: Some(repo.clone()),
+        ..FileFilter::default()
+    };
+    let removed = store.remove_files(&filter).unwrap();
+    assert_eq!(
+        removed.iter().map(|file| file.size).collect::<Vec<_>>(),
+        [2]
+    );
+    assert_eq!(select(&store, FileFilter::default()), [1]);
+    check_invariants(&store);
 }
 
 /// Otherwise, the files it lists would be unknown for a moment.

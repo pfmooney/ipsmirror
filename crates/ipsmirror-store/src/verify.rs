@@ -19,7 +19,7 @@ use crate::{Rejection, Result};
 
 pub(crate) const ATTRS: &str = "catalog.attrs";
 /// The part that lists all packages.
-pub(crate) const BASE: &str = "catalog.base.C";
+const BASE: &str = "catalog.base.C";
 
 /// The hashes of one piece of data, as far as they are known.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -231,7 +231,12 @@ pub(crate) fn check_manifest(
     }
     let manifest = Manifest::parse(str::from_utf8(content)?.lines())?;
     let is_same = |fmri: &Fmri| {
-        fmri.stem() == package.fmri.stem() && fmri.version() == package.fmri.version()
+        fmri.stem() == package.fmri.stem()
+            && fmri.version() == package.fmri.version()
+            // Old manifests do not name one.
+            && (expected.is_some()
+                || fmri.publisher().is_none()
+                || fmri.publisher() == package.fmri.publisher())
     };
     match manifest.fmri() {
         Some(Ok(fmri)) if is_same(&fmri) => {}
@@ -244,7 +249,12 @@ pub(crate) fn check_manifest(
 /// Checks `catalog.attrs`, and returns the files it lists.
 pub(crate) fn check_attrs(content: &[u8]) -> Result<BTreeMap<CatalogFile, FileInfo>, Rejection> {
     check_signature(ATTRS, content, None)?;
-    Ok(CatalogAttrs::parse(content)?.files)
+    let attrs = CatalogAttrs::parse(content)?;
+    let has_base = attrs.files.keys().any(|name| name.as_str() == BASE);
+    if !has_base && attrs.package_version_count != Some(0) {
+        return Err(Rejection::MissingFile(BASE.to_owned()));
+    }
+    Ok(attrs.files)
 }
 
 /// Checks another file of a catalog. For the one that lists all packages, these

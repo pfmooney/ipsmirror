@@ -308,7 +308,7 @@ fn files_that_cannot_be_deleted() {
     fs::remove_dir_all(dir).unwrap();
     std::os::unix::fs::symlink(dir, dir).unwrap();
 
-    let error = store.remove_files(&list_files(&store)).unwrap_err();
+    let error = store.remove_files(&FileFilter::default()).unwrap_err();
     assert!(matches!(error, Error::NotDeleted(1)));
     assert!(list_files(&store).is_empty());
     assert!(!paths[1].exists());
@@ -333,7 +333,7 @@ fn concurrent_use_of_one_file() {
         }
         scope.spawn(|| {
             for _ in 0..100 {
-                store.remove_files(&list_files(&store)).unwrap();
+                store.remove_files(&FileFilter::default()).unwrap();
             }
         });
     });
@@ -355,7 +355,7 @@ fn file_replaced_during_lookup() {
     crash::at_next_point({
         let (store, in_b, b) = (store.clone(), in_b.clone(), b.clone());
         move || {
-            store.remove_files(&list_files(&store)).unwrap();
+            store.remove_files(&FileFilter::default()).unwrap();
             put_file(&store, &in_b, &b, b"b").unwrap();
         }
     });

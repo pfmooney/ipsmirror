@@ -10,11 +10,18 @@ use crate::{RepoName, Result};
 
 /// Catalogs, which are kept in numbered directories
 impl Disk {
-    /// Moves a catalog to its place, and returns its new number.
-    pub(crate) fn place_catalog(&self, temp: Temp, repo: &RepoName) -> Result<i64> {
+    /// Moves a catalog to its place, and returns its new number. That of the
+    /// current one is not reused, even if its files are gone.
+    pub(crate) fn place_catalog(
+        &self,
+        temp: Temp,
+        repo: &RepoName,
+        current: Option<i64>,
+    ) -> Result<i64> {
         let relative = Path::new(&repo.dir_name()).join("catalog");
         let others = list(&self.repos_dir().join(&relative))?;
-        let last = others.iter().filter_map(|path| number(path)).max();
+        let used = others.iter().filter_map(|path| number(path));
+        let last = used.chain(current).max();
         let number = last.unwrap_or(0) + 1;
         temp.move_to(&self.repos_dir(), &relative.join(number.to_string()))?;
         Ok(number)

@@ -189,14 +189,18 @@ fn prune(mirror: &Mirror, request: PruneRequest) -> anyhow::Result<Usage> {
             "unused files have no package, repository or publishing date to select them by"
         );
     }
-    let files = mirror.store().db().list_files(&filter)?;
+    let files = if request.dry_run {
+        mirror.store().db().list_files(&filter)?
+    } else {
+        tracing::info!(?filter, "pruning");
+        mirror.store().remove_files(&filter)?
+    };
     let usage = Usage {
         count: files.len() as u64,
         bytes: files.iter().map(|file| file.size).sum(),
     };
     if !request.dry_run {
-        tracing::info!(files = usage.count, bytes = usage.bytes, ?filter, "pruning");
-        mirror.store().remove_files(&files)?;
+        tracing::info!(files = usage.count, bytes = usage.bytes, "pruned");
     }
     Ok(usage)
 }

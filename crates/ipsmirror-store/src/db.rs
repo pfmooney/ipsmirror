@@ -26,7 +26,8 @@ use crate::{Error, RepoName, Result};
 pub(crate) use packages::ManifestRow;
 pub use query::{FileFilter, FileId, FileInfo, RefreshState, RepoStatus, Status};
 
-const SCHEMA_VERSION: i64 = 1;
+/// To be raised with every change of the schema.
+const SCHEMA_VERSION: i64 = 2;
 
 /// The records about repositories, packages and files.
 ///
@@ -88,10 +89,24 @@ pub struct Sources {
 /// [`Error::RepoChanged`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Repo {
-    pub name: RepoName,
-    pub sources: Sources,
+    name: RepoName,
+    sources: Sources,
+    version: (i64, i64),
+}
+
+impl Repo {
+    pub fn name(&self) -> &RepoName {
+        &self.name
+    }
+
+    pub fn sources(&self) -> &Sources {
+        &self.sources
+    }
+
     /// ID and revision. Neither is ever reused, and later ones are greater.
-    pub version: (i64, i64),
+    pub fn version(&self) -> (i64, i64) {
+        self.version
+    }
 }
 
 /// Repositories and their catalogs
@@ -174,8 +189,13 @@ impl Database {
         Ok(publishers.collect::<Result<_, _>>()?)
     }
 
-    pub(crate) fn check_repo(&self, repo: &Repo) -> Result<()> {
-        current_id(&self.lock(), repo).map(|_| ())
+    /// Fails unless the repository still is what it was. Returns the number of
+    /// its current catalog.
+    pub(crate) fn check_repo(&self, repo: &Repo) -> Result<Option<i64>> {
+        let conn = self.lock();
+        let id = current_id(&conn, repo)?;
+        let sql = "SELECT catalog FROM repo WHERE id = ?";
+        Ok(conn.query_row(sql, [id], |row| row.get(0))?)
     }
 
     pub(crate) fn delete_repo(&self, repo: &RepoName) -> Result<()> {

@@ -35,7 +35,8 @@ metadata operations reach it instead of the upstream repository.
 - **Catalog commit**: download to temporary files, verify every part, then switch
   to the new snapshot in one step. Until then, the previous one stays. Nothing
   that `catalog.attrs` lists is requested before its own signature was verified.
-  Catalogs are signed, so they are served byte-for-byte.
+  Catalogs are signed, so they are served byte-for-byte. One without the part that
+  lists the packages is only accepted if it says that it has none.
 - All files of a catalog share a limit of 1 GiB, which is charged as data arrives.
   A refresh thus fails as soon as it is exceeded, no matter how many downloads run
   in parallel. The limit is there to protect the disk. OmniOS core needs 1.1 kB
@@ -47,7 +48,8 @@ metadata operations reach it instead of the upstream repository.
 - **Manifests** are fetched eagerly in the background after a catalog change,
   with bounded concurrency. One requested by a client jumps the queue. The next
   successful catalog check resumes with those that are still missing, even if the
-  catalog is the same. They are stored on disk and parsed into SQLite.
+  catalog is the same. They are stored on disk and parsed into SQLite. One that
+  arrives after the catalog has changed, and lists another digest, is dropped.
 
 ## File store
 
@@ -88,7 +90,10 @@ metadata operations reach it instead of the upstream repository.
   a condition variable to wait on. Unrelated work does not wait, and waiting can
   be given a way to bail out.
 - A file is added before its database row, and a row is removed before its file.
-  A crash can leave an orphan file, but not a row pointing at nothing.
+  A crash can leave an orphan file, but not a row pointing at nothing. This
+  includes power failures: a file and all directories above it are synced first.
+- The database has a schema version. State from before the first release is not
+  converted: the server refuses to open it.
 - Each repo has an ID that is never reused, and a revision that changes with its
   sources. Metadata is only stored while both are the same as when it was
   requested, so nothing from a removed repo or former source is kept.
@@ -162,6 +167,7 @@ the URLs belong to the repo with the longer name.
 Pruning is manual, and removes package files to free up space. They are selected
 by package name, age (last access, download, or publish date), size or repo, with
 a dry-run mode. Files also used by packages outside the selection are kept.
+Each file is checked again in the transaction that removes it.
 Manifests are not pruned, as those in the catalog would be fetched again.
 
 ## Technology

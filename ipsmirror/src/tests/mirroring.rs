@@ -111,7 +111,7 @@ impl Site {
         let repo = REPO.parse().unwrap();
         put_catalog(store, &repo, &self.base(), MODIFIED_SECONDS);
         let repo = store.db().repo(&repo).unwrap();
-        for package in store.db().missing_manifests(&repo.name).unwrap() {
+        for package in store.db().missing_manifests(repo.name()).unwrap() {
             let manifest = self.manifest(package.fmri.stem());
             let writer = written(store, &manifest, MODIFIED_SECONDS);
             store.put_manifest(&repo, &package, writer).unwrap();
@@ -831,6 +831,64 @@ async fn incomplete_catalog_is_not_stored() {
     assert_eq!(outcome, Outcome::complete(&attrs(&old.base())));
     assert!(server.last_error().unwrap().contains("catalog.base.C"));
     assert!(temporary_files(&state).is_empty());
+}
+
+/// Attributes without any parts.
+fn attrs_without_parts(count: Option<u64>) -> Vec<u8> {
+    sign(json!({"package-version-count": count, "parts": {}, "updates": {}, "version": 1}))
+}
+
+#[tokio::test]
+async fn catalog_without_packages_or_parts() {
+    let filled = Site::new(&["a"], &[]);
+    for old in [None, Some(&filled)] {
+        let new = attrs_without_parts(Some(0));
+        let expected = Outcome::complete(&new);
+        let main = FakeServer::start(move |_| Reply::ok(new.clone())).await;
+        let (_state, server) = start("", old, &main.url, &[]).await;
+        assert_eq!(server.try_get(ATTRS).await, expected);
+        assert_eq!(server.last_error(), None);
+        for path in ["catalog/1/catalog.base.C", "publisher/0/", "publisher/1/"] {
+            assert_eq!(server.try_get(path).await.status, 404, "{path}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn catalog_with_packages_needs_parts() {
+    let old = Site::new(&["a"], &[]);
+    for count in [None, Some(1)] {
+        let main = FakeServer::start(move |_| Reply::ok(attrs_without_parts(count))).await;
+        let (_state, server) = start("", Some(&old), &main.url, &[]).await;
+        let expected = Outcome::complete(&attrs(&old.base()));
+        assert_eq!(server.try_get(ATTRS).await, expected);
+        assert!(server.last_error().unwrap().contains("catalog.base.C"));
+    }
+}
+
+#[tokio::test]
+async fn metadata_is_requested_again_if_it_breaks_off() {
+    let site = Site::new(&["a"], &[]);
+    let is_first = AtomicBool::new(true);
+    let main = {
+        let site = site.clone();
+        FakeServer::start(move |path| {
+            let reply = site.reply(path);
+            match path.ends_with("base.C") && is_first.swap(false, Ordering::Relaxed) {
+                true => reply.truncated(),
+                false => reply,
+            }
+        })
+        .await
+    };
+    let (_state, server) = start("", None, &main.url, &[]).await;
+    assert_eq!(server.try_get(ATTRS).await.status, 200);
+    let base = "catalog/1/catalog.base.C";
+    assert_eq!(server.try_get(base).await, Outcome::complete(&site.base()));
+    assert_eq!(
+        requests(&main)[..3],
+        [ATTRS, &base.to_lowercase(), &base.to_lowercase()]
+    );
 }
 
 #[tokio::test]

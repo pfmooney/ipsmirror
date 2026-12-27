@@ -6,7 +6,8 @@
 
 use std::time::SystemTime;
 
-use rusqlite::{Row, named_params};
+use rusqlite::types::Value;
+use rusqlite::{OptionalExtension, Row, ToSql, named_params};
 
 use super::files::file_key;
 use super::{Database, Repo, current_id, from_seconds, now, parsed, repo_id, time, to_seconds};
@@ -101,47 +102,32 @@ impl Database {
     /// Lists stored files, ordered by key.
     pub fn list_files(&self, filter: &FileFilter) -> Result<Vec<FileInfo>> {
         let conn = self.lock();
-        let mut query = conn.prepare_cached(
-            "SELECT * FROM file
-            WHERE size >= ifnull(:min_size, 0)
-                AND (:downloaded IS NULL OR downloaded < :downloaded)
-                AND (:accessed IS NULL OR ifnull(accessed, downloaded) < :accessed)
-                AND CASE
-                    WHEN :unused THEN coalesce(:package, :repo, :published) IS NULL
-                        AND NOT EXISTS (SELECT 1 FROM file_use WHERE file_id = file.id)
-                    WHEN coalesce(:package, :repo, :published) IS NULL THEN true
-                    -- Whether all uses meet the conditions, or NULL without any.
-                    ELSE (
-                        SELECT min(stem GLOB ifnull(:package, '*')
-                            AND repo.name = ifnull(:repo, repo.name)
-                            AND (:published IS NULL OR ifnull(published < :published, false)))
-                        FROM file_use JOIN package ON package.id = package_id
-                            JOIN repo ON repo.id = repo_id
-                        WHERE file_id = file.id)
-                    END
-            ORDER BY name, variant",
-        )?;
-        let files = query.query_map(
-            named_params! {
-                ":package": filter.package,
-                ":repo": filter.repo.as_ref().map(RepoName::as_str),
-                ":published": filter.published_before.map(to_seconds),
-                ":unused": filter.unused,
-                ":min_size": filter.min_size,
-                ":downloaded": filter.downloaded_before.map(to_seconds),
-                ":accessed": filter.accessed_before.map(to_seconds),
-            },
-            |row| {
-                Ok(FileInfo {
-                    id: FileId(row.get("id")?),
-                    key: file_key(row)?,
-                    size: row.get("size")?,
-                    downloaded: from_seconds(row.get("downloaded")?),
-                    accessed: time(row, "accessed")?,
-                })
-            },
-        )?;
+        let sql = format!("SELECT * FROM file WHERE {IS_SELECTED} ORDER BY name, variant");
+        let mut query = conn.prepare_cached(&sql)?;
+        let files = query.query_map(&filter_params(filter).each_ref().map(as_param), file_info)?;
         Ok(files.collect::<Result<_, _>>()?)
+    }
+
+    /// Deletes those of the files that exist and meet the filter, and returns
+    /// them.
+    pub(crate) fn delete_files(
+        &self,
+        ids: &[FileId],
+        filter: &FileFilter,
+    ) -> Result<Vec<FileInfo>> {
+        let sql = format!("DELETE FROM file WHERE id = :id AND {IS_SELECTED} RETURNING *");
+        self.durable_transaction(|tx| {
+            let mut delete = tx.prepare_cached(&sql)?;
+            let filter = filter_params(filter);
+            let mut params = filter.each_ref().map(as_param).to_vec();
+            let mut deleted = Vec::new();
+            for id in ids {
+                params.push((":id", &id.0));
+                deleted.extend(delete.query_row(&*params, file_info).optional()?);
+                params.pop();
+            }
+            Ok(deleted)
+        })
     }
 
     pub fn status(&self) -> Result<Status> {
@@ -180,6 +166,55 @@ impl Database {
             file_bytes,
         })
     }
+}
+
+/// Whether a file meets a [`FileFilter`].
+const IS_SELECTED: &str = "size >= ifnull(:min_size, 0)
+    AND (:downloaded IS NULL OR downloaded < :downloaded)
+    AND (:accessed IS NULL OR ifnull(accessed, downloaded) < :accessed)
+    AND CASE
+        WHEN :unused THEN coalesce(:package, :repo, :published) IS NULL
+            AND NOT EXISTS (SELECT 1 FROM file_use WHERE file_id = file.id)
+        WHEN coalesce(:package, :repo, :published) IS NULL THEN true
+        -- Whether all uses meet the conditions, or NULL without any.
+        ELSE (
+            SELECT min(stem GLOB ifnull(:package, '*')
+                AND repo.name = ifnull(:repo, repo.name)
+                AND (:published IS NULL OR ifnull(published < :published, false)))
+            FROM file_use JOIN package ON package.id = package_id
+                JOIN repo ON repo.id = repo_id
+            WHERE file_id = file.id)
+        END";
+
+type Param<T> = (&'static str, T);
+
+fn filter_params(filter: &FileFilter) -> [Param<Value>; 7] {
+    let seconds = |time: Option<SystemTime>| time.map(to_seconds).into();
+    let repo = filter.repo.as_ref().map(ToString::to_string);
+    let size = |size| i64::try_from(size).unwrap_or(i64::MAX);
+    [
+        (":package", filter.package.clone().into()),
+        (":repo", repo.into()),
+        (":published", seconds(filter.published_before)),
+        (":unused", filter.unused.into()),
+        (":min_size", filter.min_size.map(size).into()),
+        (":downloaded", seconds(filter.downloaded_before)),
+        (":accessed", seconds(filter.accessed_before)),
+    ]
+}
+
+fn as_param((name, value): &Param<Value>) -> Param<&dyn ToSql> {
+    (name, value)
+}
+
+fn file_info(row: &Row) -> rusqlite::Result<FileInfo> {
+    Ok(FileInfo {
+        id: FileId(row.get("id")?),
+        key: file_key(row)?,
+        size: row.get("size")?,
+        downloaded: from_seconds(row.get("downloaded")?),
+        accessed: time(row, "accessed")?,
+    })
 }
 
 fn refresh_state(row: &Row) -> rusqlite::Result<RefreshState> {

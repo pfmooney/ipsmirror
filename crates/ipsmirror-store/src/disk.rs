@@ -280,11 +280,11 @@ impl Temp {
             let parent = dir.clone();
             dir.push(component);
             match fs::create_dir(&dir) {
-                Ok(()) => sync_dir(&parent)?,
-                // If another thread did this just now, it may not be synced yet.
-                // At worst, a power failure then makes a file read as absent.
-                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error).at(&dir),
+                Err(error) if error.kind() != ErrorKind::AlreadyExists => {
+                    return Err(error).at(&dir);
+                }
+                // One that exists may be new too, and not synced yet.
+                _ => sync_dir(&parent)?,
             }
         }
         let target = base.join(relative);
