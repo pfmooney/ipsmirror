@@ -309,7 +309,13 @@ fn files_that_cannot_be_deleted() {
     std::os::unix::fs::symlink(dir, dir).unwrap();
 
     let error = store.remove_files(&FileFilter::default()).unwrap_err();
-    assert!(matches!(error, Error::NotDeleted(1)));
+    assert!(matches!(
+        error,
+        Error::NotDeleted {
+            left: 1,
+            removed: 2
+        }
+    ));
     assert!(list_files(&store).is_empty());
     assert!(!paths[1].exists());
 }

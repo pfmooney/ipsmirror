@@ -91,7 +91,8 @@ pub struct Sources {
 pub struct Repo {
     name: RepoName,
     sources: Sources,
-    version: (i64, i64),
+    /// ID and revision. Neither is ever reused, and later ones are greater.
+    pub(crate) version: (i64, i64),
 }
 
 impl Repo {
@@ -102,17 +103,24 @@ impl Repo {
     pub fn sources(&self) -> &Sources {
         &self.sources
     }
+}
 
-    /// ID and revision. Neither is ever reused, and later ones are greater.
-    pub fn version(&self) -> (i64, i64) {
-        self.version
-    }
+/// All repositories at one point in time.
+///
+/// Every change of them returns the result, which must not be ignored where a
+/// copy is kept.
+#[derive(Debug)]
+#[must_use]
+pub struct Repos {
+    /// Increases with each change, as long as the database is open.
+    pub number: u64,
+    pub by_name: BTreeMap<RepoName, Repo>,
 }
 
 /// Repositories and their catalogs
 impl Database {
     /// Fails with [`Error::RepoExists`] if there already is one of this name.
-    pub fn add_repo(&self, repo: &RepoName, sources: &Sources) -> Result<()> {
+    pub fn add_repo(&self, repo: &RepoName, sources: &Sources) -> Result<Repos> {
         self.durable_transaction(|tx| {
             let added = tx.execute(
                 "INSERT INTO repo (name, url) VALUES (?, ?) ON CONFLICT DO NOTHING",
@@ -121,12 +129,13 @@ impl Database {
             if added == 0 {
                 return Err(Error::RepoExists(repo.clone()));
             }
-            insert_mirrors(tx, tx.last_insert_rowid(), sources)
+            insert_mirrors(tx, tx.last_insert_rowid(), sources)?;
+            repos(tx)
         })
     }
 
     /// Replaces the sources of a repository, and keeps all that is stored.
-    pub fn set_sources(&self, repo: &RepoName, sources: &Sources) -> Result<()> {
+    pub fn set_sources(&self, repo: &RepoName, sources: &Sources) -> Result<Repos> {
         self.durable_transaction(|tx| {
             let id = repo_id(tx, repo)?;
             tx.execute(
@@ -134,49 +143,18 @@ impl Database {
                 params![sources.main, id],
             )?;
             tx.execute("DELETE FROM mirror WHERE repo_id = ?", [id])?;
-            insert_mirrors(tx, id, sources)
+            insert_mirrors(tx, id, sources)?;
+            repos(tx)
         })
     }
 
-    /// All repositories with their sources.
-    pub fn repos(&self) -> Result<BTreeMap<RepoName, Sources>> {
-        let conn = self.lock();
-        let mut query = conn.prepare_cached(
-            "SELECT name, repo.url, mirror.url AS mirror
-            FROM repo LEFT JOIN mirror ON repo_id = repo.id",
-        )?;
-        let mut rows = query.query([])?;
-        let mut repos = BTreeMap::new();
-        while let Some(row) = rows.next()? {
-            let main = row.get("url")?;
-            let sources = repos.entry(parsed(row, "name")?).or_insert(Sources {
-                main,
-                mirrors: BTreeSet::new(),
-            });
-            sources.mirrors.extend(row.get::<_, Option<_>>("mirror")?);
-        }
-        Ok(repos)
+    pub fn repos(&self) -> Result<Repos> {
+        repos(&self.lock())
     }
 
     pub fn repo(&self, name: &RepoName) -> Result<Repo> {
-        let conn = self.lock();
-        let (version, main) = conn
-            .prepare_cached("SELECT id, revision, url FROM repo WHERE name = ?")?
-            .query_row([name.as_str()], |row| {
-                Ok(((row.get(0)?, row.get(1)?), row.get(2)?))
-            })
-            .optional()?
-            .ok_or_else(|| Error::UnknownRepo(name.clone()))?;
-        let mut query = conn.prepare_cached("SELECT url FROM mirror WHERE repo_id = ?")?;
-        let mirrors = query.query_map([version.0], |row| row.get(0))?;
-        Ok(Repo {
-            name: name.clone(),
-            sources: Sources {
-                main,
-                mirrors: mirrors.collect::<Result<_, _>>()?,
-            },
-            version,
-        })
+        let repo = self.repos()?.by_name.remove(name);
+        repo.ok_or_else(|| Error::UnknownRepo(name.clone()))
     }
 
     /// The publisher of all packages in the current catalog, if there are any.
@@ -198,10 +176,11 @@ impl Database {
         Ok(conn.query_row(sql, [id], |row| row.get(0))?)
     }
 
-    pub(crate) fn delete_repo(&self, repo: &RepoName) -> Result<()> {
+    pub(crate) fn delete_repo(&self, repo: &RepoName) -> Result<Repos> {
         self.durable_transaction(|tx| {
             tx.execute("DELETE FROM repo WHERE id = ?", [repo_id(tx, repo)?])?;
-            packages::delete_unused_payloads(tx)
+            packages::delete_unused_payloads(tx)?;
+            repos(tx)
         })
     }
 
@@ -292,6 +271,33 @@ fn transaction<T>(conn: &mut Connection, f: impl FnOnce(&Transaction) -> Result<
     let value = f(&tx)?;
     tx.commit()?;
     Ok(value)
+}
+
+fn repos(conn: &Connection) -> Result<Repos> {
+    let mut query = conn.prepare_cached(
+        "SELECT repo.*, mirror.url AS mirror FROM repo LEFT JOIN mirror ON repo_id = repo.id",
+    )?;
+    let mut rows = query.query([])?;
+    let mut by_name = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let name: RepoName = parsed(row, "name")?;
+        let repo = Repo {
+            name: name.clone(),
+            sources: Sources {
+                main: row.get("url")?,
+                mirrors: BTreeSet::new(),
+            },
+            version: (row.get("id")?, row.get("revision")?),
+        };
+        let repo = by_name.entry(name).or_insert(repo);
+        repo.sources
+            .mirrors
+            .extend(row.get::<_, Option<_>>("mirror")?);
+    }
+    Ok(Repos {
+        number: conn.total_changes(),
+        by_name,
+    })
 }
 
 fn repo_id(conn: &Connection, repo: &RepoName) -> Result<i64> {

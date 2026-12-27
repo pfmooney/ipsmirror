@@ -186,24 +186,27 @@ fn answer(
     refreshed: bool,
 ) -> anyhow::Result<Answer> {
     let store = mirror.store();
-    let repos = store.db().repos()?;
+    let repos = mirror.repos();
     let Some(target) = Target::parse(uri.path(), repos.keys()) else {
         return Ok(Answer::NotFound);
     };
     let repo = &target.repo;
-    let live = || mirror.live(repo);
+    let live = &repos[repo];
     let without_catalog = || {
         Ok(match store.find_catalog_file(repo, ATTRS)? {
             Some(_) => Answer::NotFound,
-            None => Answer::AfterRefresh(live()?),
+            None => Answer::AfterRefresh(live.clone()),
         })
     };
     // Before the check of the publisher, which may be that of a newer catalog.
     if !refreshed && matches!(&target.endpoint, Endpoint::Catalog(name) if name == ATTRS) {
-        return Ok(Answer::AfterRefresh(live()?));
+        return Ok(Answer::AfterRefresh(live.clone()));
     }
     // Without packages, any could be the right one.
-    let publisher = store.db().publisher(repo)?;
+    let publisher = match target.endpoint {
+        Endpoint::Versions => None,
+        _ => store.db().publisher(repo)?,
+    };
     if let (Some(requested), Some(publisher)) = (&target.publisher, &publisher)
         && requested != publisher
     {
@@ -233,21 +236,21 @@ fn answer(
             if let Some(file) = store.find_manifest(repo, fmri)? {
                 (file, TEXT)
             } else if let Some(package) = store.db().catalog_package(repo, fmri)? {
-                return Ok(Answer::Fetch(live()?, Item::Manifest(package)));
+                return Ok(Answer::Fetch(live.clone(), Item::Manifest(package)));
             } else {
                 return without_catalog();
             }
         }
         Endpoint::File(name) => {
             let Some(file) = store.find_file(repo, name)? else {
-                return Ok(Answer::Fetch(live()?, Item::File(name.clone())));
+                return Ok(Answer::Fetch(live.clone(), Item::File(name.clone())));
             };
             (file, FILE)
         }
         Endpoint::Search(path) => {
             let query = uri.query().map(|query| format!("?{query}"));
             let query = format!("{path}{}", query.unwrap_or_default());
-            return Ok(Answer::Search(live()?, query));
+            return Ok(Answer::Search(live.clone(), query));
         }
     };
     let response = stored(file, content_type, uri, headers);

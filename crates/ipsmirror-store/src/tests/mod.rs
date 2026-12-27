@@ -147,7 +147,7 @@ fn sources(main: &str, mirrors: &[&str]) -> Sources {
 fn add_empty_repo(store: &Store, name: &str) -> RepoName {
     let repo = repo(name);
     let sources = sources("http://main", &["http://mirror"]);
-    store.db().add_repo(&repo, &sources).unwrap();
+    drop(store.db().add_repo(&repo, &sources).unwrap());
     repo
 }
 

@@ -160,7 +160,7 @@ fn act(store: &Store, action: &str) -> Result<()> {
             fs::remove_dir_all(path(store, "repos/a%2Fb/catalog")).unwrap();
             store.put_catalog(&store.db().repo(&repo)?, catalog)
         }
-        "remove repo" => store.remove_repo(&repo),
+        "remove repo" => store.remove_repo(&repo).map(drop),
         _ => unreachable!("{action}"),
     }
 }

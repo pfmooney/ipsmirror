@@ -8,20 +8,23 @@
 //! that started them are cancelled. What they store goes through [`Store`],
 //! which refuses it if the repository was removed or changed meanwhile.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, SystemTime};
 
-use anyhow::ensure;
+use anyhow::{Context, ensure};
 use axum::http::{HeaderValue, StatusCode};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use ips_catalog::Package;
 use ips_types::ContentHash;
 use ipsmirror_fetch::{
     Client, Error as FetchError, Fetch, Priority, Request, Response, Size, SourceConfig, Upstream,
+    parse_source_url,
 };
-use ipsmirror_store::{Budget, Error as StoreError, FileWriter, Rejection, Repo, RepoName, Store};
+use ipsmirror_store::{
+    Budget, Error as StoreError, FileWriter, Rejection, Repo, RepoName, Repos, Sources, Store,
+};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::spawn_blocking;
 use tokio::time::{Instant, timeout_at};
@@ -39,7 +42,8 @@ const MAX_MANIFEST: u64 = 64 * MIB;
 const MAX_SEARCH: u64 = 16 * MIB;
 const MIB: u64 = 1024 * 1024;
 
-/// All repositories with their sources.
+/// All repositories with their sources, which can only be changed through this
+/// while the server runs.
 pub struct Mirror {
     store: Arc<Store>,
     config: Arc<Config>,
@@ -47,9 +51,17 @@ pub struct Mirror {
     client: Option<Client>,
     /// Has a permit for each search that clients may still start.
     pub(crate) searches: Arc<Semaphore>,
-    /// Created on first use, and replaced when the sources have changed. The
-    /// database decides which repositories exist.
-    live: Mutex<HashMap<RepoName, Arc<LiveRepo>>>,
+    table: Mutex<Table>,
+}
+
+pub type LiveRepos = BTreeMap<RepoName, Arc<LiveRepo>>;
+
+/// The repositories as they were after a change of the database.
+#[derive(Default)]
+struct Table {
+    repos: Arc<LiveRepos>,
+    /// See [`Repos::number`].
+    number: u64,
 }
 
 impl Mirror {
@@ -61,9 +73,9 @@ impl Mirror {
             client: client.transpose()?,
             searches: Arc::new(Semaphore::new(config.max_searches.get().into())),
             config: Arc::new(config),
-            live: Mutex::default(),
+            table: Mutex::default(),
         };
-        mirror.repos_changed()?;
+        mirror.publish(mirror.store.db().repos()?);
         Ok(mirror)
     }
 
@@ -71,35 +83,63 @@ impl Mirror {
         &self.store
     }
 
-    /// Brings the live state in line with the database, and starts fetching
-    /// missing manifests for new repositories and sources. To be called after
-    /// changes. Without that, they are only noticed when clients need something
-    /// that is not stored. This blocks.
-    pub fn repos_changed(&self) -> Result<(), StoreError> {
-        let repos = self.store.db().repos()?;
-        lock(&self.live).retain(|name, _| repos.contains_key(name));
-        for name in repos.keys() {
-            match self.live(name) {
-                Err(StoreError::UnknownRepo(_)) => {}
-                result => drop(result?),
-            }
-        }
+    /// The repositories to route requests to.
+    pub fn repos(&self) -> Arc<LiveRepos> {
+        lock(&self.table).repos.clone()
+    }
+
+    /// Adds a repository, and starts fetching its catalog. This blocks, like the
+    /// other changes below.
+    pub fn add_repo(&self, name: &RepoName, sources: Sources) -> anyhow::Result<()> {
+        let sources = valid(sources)?;
+        self.publish(self.store.db().add_repo(name, &sources)?);
+        tracing::info!(%name, ?sources, "repository added");
+        self.start_refresh(name);
         Ok(())
     }
 
-    /// The state for the current sources of a repository. This blocks.
-    pub fn live(&self, name: &RepoName) -> Result<Arc<LiveRepo>, StoreError> {
-        let repo = self.store.db().repo(name)?;
-        let mut live = lock(&self.live);
-        // It is newer if the repository has changed again since the lookup.
-        if let Some(live) = live.get(name)
-            && live.repo.version() >= repo.version()
-        {
-            return Ok(live.clone());
+    /// Replaces the sources of a repository, and checks for a new catalog.
+    pub fn set_sources(&self, name: &RepoName, sources: Sources) -> anyhow::Result<()> {
+        let sources = valid(sources)?;
+        self.publish(self.store.db().set_sources(name, &sources)?);
+        tracing::info!(%name, ?sources, "repository changed");
+        self.start_refresh(name);
+        Ok(())
+    }
+
+    pub fn remove_repo(&self, name: &RepoName) -> anyhow::Result<()> {
+        self.publish(self.store.remove_repo(name)?);
+        tracing::info!(%name, "repository removed");
+        Ok(())
+    }
+
+    /// Brings the table in line with the database, unless a later change already
+    /// did. Repositories that have not changed keep their state.
+    fn publish(&self, repos: Repos) {
+        let mut table = lock(&self.table);
+        if table.number > repos.number {
+            return;
         }
-        let new = self.new_live(repo);
-        live.insert(name.clone(), new.clone());
-        Ok(new)
+        let live = repos.by_name.into_iter().map(|(name, repo)| {
+            let live = match table.repos.get(&name) {
+                Some(live) if live.repo == repo => live.clone(),
+                _ => self.new_live(repo),
+            };
+            (name, live)
+        });
+        *table = Table {
+            repos: Arc::new(live.collect()),
+            number: repos.number,
+        };
+    }
+
+    /// In the background, as the source may not be reachable.
+    fn start_refresh(&self, name: &RepoName) {
+        if let Some(live) = self.repos().get(name)
+            && !live.is_main_down()
+        {
+            live.check_catalog(true);
+        }
     }
 
     fn new_live(&self, repo: Repo) -> Arc<LiveRepo> {
@@ -107,12 +147,16 @@ impl Mirror {
             url: url.clone(),
             max_requests: self.config.max_requests_per_source,
         };
-        let mirrors: Vec<_> = repo.sources().mirrors.iter().map(config).collect();
+        // They were valid when they were stored, maybe by an older version.
+        let report = |error: &_| tracing::error!(repo = %repo.name(), %error, "cannot use source");
+        let mirrors = repo.sources().mirrors.iter();
+        let mirrors: Vec<_> = mirrors
+            .filter(|url| parse_source_url(url).inspect_err(report).is_ok())
+            .map(config)
+            .collect();
         let upstream = self.client.as_ref().and_then(|client| {
             Upstream::new(client.clone(), &config(&repo.sources().main), &mirrors)
-                .inspect_err(
-                    |error| tracing::error!(repo = %repo.name(), %error, "cannot use sources"),
-                )
+                .inspect_err(report)
                 .ok()
         });
         let (catalog_checked, checks) = watch::channel(());
@@ -129,25 +173,13 @@ impl Mirror {
         live
     }
 
-    /// Brings the live state of one repository in line with the database, and
-    /// starts a check for a new catalog, unless this is `offline`. This blocks.
-    pub fn start_refresh(&self, name: &RepoName) -> Result<(), StoreError> {
-        let live = self.live(name)?;
-        if !live.is_main_down() {
-            live.check_catalog(true);
-        }
-        Ok(())
-    }
-
     /// Checks for a new catalog regardless of the cooldown, and waits for the
     /// result. Joins a check that is already in progress.
-    pub async fn refresh(self: &Arc<Self>, name: &RepoName) -> anyhow::Result<()> {
-        let live = blocking({
-            let (mirror, name) = (self.clone(), name.clone());
-            move || mirror.live(&name)
-        });
-        let live = live.await?;
+    pub async fn refresh(&self, name: &RepoName) -> anyhow::Result<()> {
+        let live = self.repos().get(name).cloned();
+        let live = live.ok_or_else(|| StoreError::UnknownRepo(name.clone()))?;
         ensure!(!self.config.offline, "the `offline` setting is on");
+        parse_source_url(&live.repo.sources().main).context("cannot use the main source")?;
         ensure!(
             !live.is_main_down(),
             "main source {} is down, and is used again once it responds",
@@ -159,6 +191,21 @@ impl Mirror {
         outcome.transpose().map_err(anyhow::Error::msg)?;
         Ok(())
     }
+}
+
+/// Checks sources, and returns them in their normal form.
+fn valid(sources: Sources) -> anyhow::Result<Sources> {
+    let mirrors = sources.mirrors.iter().map(|url| parse_source_url(url));
+    let sources = Sources {
+        main: parse_source_url(&sources.main)?,
+        mirrors: mirrors.collect::<Result<_, _>>()?,
+    };
+    ensure!(
+        !sources.mirrors.contains(&sources.main),
+        "{} is both the main source and a mirror",
+        sources.main
+    );
+    Ok(sources)
 }
 
 /// Fetches missing manifests now and after each successful check of the
@@ -185,7 +232,7 @@ pub struct LiveRepo {
     pub(crate) store: Arc<Store>,
     config: Arc<Config>,
     pub(crate) repo: Repo,
-    /// `None` if no source may be contacted.
+    /// `None` if no source may be contacted, or the URL of the main one is invalid.
     upstream: Option<Upstream>,
     /// What clients wait for. Each has a task, which removes it at the end.
     tasks: Mutex<HashMap<Item, watch::Receiver<Progress>>>,
@@ -628,4 +675,30 @@ pub async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static)
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().expect("no panics while locked")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn late_changes_do_not_undo_newer_ones() {
+        let state = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(state.path(), true).unwrap());
+        let config = "listen = \"[::1]:0\"\nstate_dir = \"\"\noffline = true\n";
+        let mirror = Mirror::new(store.clone(), toml::from_str(config).unwrap()).unwrap();
+        let name = "a".parse().unwrap();
+        let sources = Sources {
+            main: "http://main".to_owned(),
+            mirrors: Default::default(),
+        };
+        let before = store.db().repos().unwrap();
+        mirror.add_repo(&name, sources).unwrap();
+        let present = store.db().repos().unwrap();
+        mirror.publish(before);
+        assert!(mirror.repos().contains_key(&name));
+        mirror.remove_repo(&name).unwrap();
+        mirror.publish(present);
+        assert!(mirror.repos().is_empty());
+    }
 }

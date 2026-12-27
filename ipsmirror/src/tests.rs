@@ -8,6 +8,7 @@
 mod admin;
 mod mirroring;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write as _;
 use std::net::SocketAddr;
@@ -80,7 +81,7 @@ fn add_repo(store: &Store, name: &str) -> RepoName {
         main: "http://main.example".to_owned(),
         mirrors: ["http://mirror.example".to_owned()].into(),
     };
-    store.db().add_repo(&repo, &sources).unwrap();
+    drop(store.db().add_repo(&repo, &sources).unwrap());
     repo
 }
 
@@ -149,9 +150,11 @@ impl TestServer {
     /// Serves `REPO`, and `omnios` without content.
     async fn new() -> (TempDir, Self) {
         let state = tempfile::tempdir().unwrap();
+        let store = Store::open(state.path(), true).unwrap();
+        fill(&store, &add_repo(&store, REPO));
+        add_repo(&store, "omnios");
+        drop(store);
         let server = Self::start(state.path(), OFFLINE).await;
-        fill(server.store(), &add_repo(server.store(), REPO));
-        add_repo(server.store(), "omnios");
         (state, server)
     }
 
@@ -340,14 +343,66 @@ async fn repos_change_while_serving() {
     let state = tempfile::tempdir().unwrap();
     let server = TestServer::start(state.path(), OFFLINE).await;
     assert_eq!(server.get("versions/0/").await.status, 404);
-    let repo = add_repo(server.store(), REPO);
+    let repo: RepoName = REPO.parse().unwrap();
+    let sources = Sources {
+        main: "http://main.example".to_owned(),
+        mirrors: BTreeSet::new(),
+    };
+    server.mirror.add_repo(&repo, sources.clone()).unwrap();
     assert_eq!(server.get("versions/0/").await.status, 200);
     fill(server.store(), &repo);
     assert_eq!(server.get(FILE_PATH).await.status, 200);
-    server.store().remove_repo(&repo).unwrap();
+
+    // Another one takes over the URLs with the prefix of the publisher.
+    let live = server.mirror.repos()[&repo].clone();
+    let path = format!("omnios/{FILE_PATH}");
+    assert_eq!(server.get(&path).await.status, 200);
+    let nested = format!("{REPO}/omnios").parse().unwrap();
+    server.mirror.add_repo(&nested, sources).unwrap();
+    assert_eq!(server.get(&path).await.status, 404);
+    server.mirror.remove_repo(&nested).unwrap();
+    assert_eq!(server.get(&path).await.status, 200);
+    assert!(Arc::ptr_eq(&server.mirror.repos()[&repo], &live));
+
+    server.mirror.remove_repo(&repo).unwrap();
     for path in ["versions/0/", "catalog/1/catalog.attrs", FILE_PATH] {
         assert_eq!(server.get(path).await.status, 404);
     }
+}
+
+/// Whatever the order, the server ends up with what is in the database.
+#[tokio::test]
+async fn concurrent_changes_of_repos() {
+    let state = tempfile::tempdir().unwrap();
+    let server = TestServer::start(state.path(), OFFLINE).await;
+    let mut changes = JoinSet::new();
+    for task in 0..8 {
+        let mirror = server.mirror.clone();
+        changes.spawn_blocking(move || {
+            let sources = |main: &str| Sources {
+                main: main.to_owned(),
+                mirrors: BTreeSet::new(),
+            };
+            let own = format!("own{task}").parse().unwrap();
+            let shared = "shared".parse().unwrap();
+            mirror.add_repo(&own, sources("http://new")).unwrap();
+            for index in 0..50 {
+                let main = format!("http://host/{index}");
+                mirror.set_sources(&own, sources(&main)).unwrap();
+                // The other tasks may be faster.
+                let _ = mirror.add_repo(&shared, sources("http://old"));
+                let _ = mirror.set_sources(&shared, sources("http://new"));
+                let _ = mirror.remove_repo(&shared);
+                assert_eq!(mirror.repos()[&own].repo.sources().main, main);
+            }
+        });
+    }
+    changes.join_all().await;
+    let repos = server.mirror.repos();
+    let repos: Vec<_> = repos.values().map(|live| live.repo.clone()).collect();
+    let stored = server.store().db().repos().unwrap().by_name;
+    assert_eq!(repos.len(), 8);
+    assert!(repos.iter().eq(stored.values()));
 }
 
 #[tokio::test]

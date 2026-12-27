@@ -30,7 +30,7 @@ mod tests;
 mod verify;
 
 pub use db::{
-    Database, FileFilter, FileId, FileInfo, RefreshState, Repo, RepoStatus, Sources, Status,
+    Database, FileFilter, FileId, FileInfo, RefreshState, Repo, RepoStatus, Repos, Sources, Status,
 };
 pub use disk::{Budget, Disk, DiskFile, FileWriter};
 pub use error::{Error, Rejection, Result};

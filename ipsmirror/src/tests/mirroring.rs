@@ -8,7 +8,6 @@
 #[path = "../../../crates/ipsmirror-fetch/tests/fake/mod.rs"]
 pub mod fake;
 
-use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::time::Duration;
@@ -133,13 +132,36 @@ async fn start(
     main: &str,
     mirrors: &[&FakeServer],
 ) -> (TempDir, TestServer) {
+    let fill = |store: &Store| {
+        if let Some(site) = site {
+            site.fill(store);
+        }
+    };
+    start_with(settings, &sources(main, mirrors), fill).await
+}
+
+/// Starts a server that only has the catalog of `site`, and fetches the manifests.
+async fn start_with_catalog(
+    settings: &str,
+    site: &Site,
+    main: &FakeServer,
+) -> (TempDir, TestServer) {
+    let repo = REPO.parse().unwrap();
+    let fill = |store: &Store| put_catalog(store, &repo, &site.base(), MODIFIED_SECONDS);
+    start_with(settings, &sources(&main.url, &[]), fill).await
+}
+
+/// Starts a server for `REPO`, after calling a function with its store.
+async fn start_with(
+    settings: &str,
+    sources: &Sources,
+    fill: impl FnOnce(&Store),
+) -> (TempDir, TestServer) {
     let state = tempfile::tempdir().unwrap();
     let store = Store::open(state.path(), true).unwrap();
     let repo = REPO.parse().unwrap();
-    store.db().add_repo(&repo, &sources(main, mirrors)).unwrap();
-    if let Some(site) = site {
-        site.fill(&store);
-    }
+    drop(store.db().add_repo(&repo, sources).unwrap());
+    fill(&store);
     drop(store);
     let server = TestServer::start(state.path(), settings).await;
     (state, server)
@@ -245,13 +267,8 @@ impl TestServer {
     }
 
     fn set_sources(&self, main: &str) {
-        let sources = sources(main, &[]);
-        let store = self.store();
-        store
-            .db()
-            .set_sources(&REPO.parse().unwrap(), &sources)
-            .unwrap();
-        self.mirror.repos_changed().unwrap();
+        let repo = REPO.parse().unwrap();
+        self.mirror.set_sources(&repo, sources(main, &[])).unwrap();
     }
 
     fn has_file(&self, content: &[u8]) -> bool {
@@ -648,7 +665,7 @@ async fn damaged_catalog() {
     until(|| server.missing_manifests().is_empty()).await;
 
     let base = "catalog/1/catalog.base.C";
-    let live = server.mirror.live(&REPO.parse().unwrap()).unwrap();
+    let live = server.mirror.repos()[&REPO.parse().unwrap()].clone();
     for (path, others) in [(ATTRS, 0), (base, 0), (ATTRS, 10), (base, 10)] {
         let before = requests(&main).len();
         fs::remove_dir_all(state.path().join("repos/omnios%2F151060%2Fcore/catalog")).unwrap();
@@ -728,6 +745,8 @@ async fn one_publisher_per_repo() {
             let path = format!("{other}/{path}");
             assert_eq!(server.try_get(&path).await.status, 404, "{path}");
         }
+        let versions = format!("{other}/versions/0");
+        assert_eq!(server.try_get(&versions).await.status, 200);
     }
     // The catalog of another repository is kept if this one becomes ambiguous.
     server.set_sources(&main.url);
@@ -1084,10 +1103,8 @@ async fn start_fetching_manifests() -> (TempDir, TestServer, FakeServer, Site) {
     let names: Vec<_> = names.iter().map(String::as_str).collect();
     let site = Site::new(&names, &[]);
     let main = site.start_paused().await;
-    let (state, server) = start("max_requests_per_source = 2", None, &main.url, &[]).await;
-    let repo = REPO.parse().unwrap();
-    put_catalog(server.store(), &repo, &site.base(), MODIFIED_SECONDS);
-    server.set_sources(&main.url);
+    let settings = "max_requests_per_source = 2";
+    let (state, server) = start_with_catalog(settings, &site, &main).await;
     until(|| requests(&main).len() == 2).await;
     (state, server, main, site)
 }
@@ -1127,14 +1144,7 @@ async fn client_benefits_from_background_fetch() {
         })
         .await
     };
-    let (_state, server) = start("", None, &main.url, &[]).await;
-    put_catalog(
-        server.store(),
-        &REPO.parse().unwrap(),
-        &site.base(),
-        MODIFIED_SECONDS,
-    );
-    server.set_sources(&main.url);
+    let (_state, server) = start_with_catalog("", &site, &main).await;
     until(|| requests(&main).len() == 1).await;
     let client = server.spawn_get(&manifest_path("a")).await;
     until(|| requests(&main).len() == 2).await;
@@ -1168,10 +1178,7 @@ async fn queued_downloads_do_not_open_files() {
 #[tokio::test]
 async fn sources_change_while_fetching_manifests() {
     let (_state, server, main, _) = start_fetching_manifests().await;
-    // Without telling the mirror, which has to notice that by itself.
-    let sources = sources(&main.url, &[]);
-    let repo = REPO.parse().unwrap();
-    server.store().db().set_sources(&repo, &sources).unwrap();
+    server.set_sources(&Unreachable::new().url);
     main.reply(100);
     settle().await;
     assert!(requests(&main).len() < 10);
@@ -1269,13 +1276,12 @@ async fn repo_removed_during_a_refresh() {
     let client = server.spawn_get(ATTRS).await;
     until(|| requests(&main).len() == 1).await;
     let repo: RepoName = REPO.parse().unwrap();
-    server.store().remove_repo(&repo).unwrap();
-    server.mirror.repos_changed().unwrap();
+    server.mirror.remove_repo(&repo).unwrap();
     assert_eq!(server.try_get(ATTRS).await.status, 404);
     // Another one of the same name.
     let down = Unreachable::new();
     let sources = sources(&down.url, &[]);
-    server.store().db().add_repo(&repo, &sources).unwrap();
+    server.mirror.add_repo(&repo, sources).unwrap();
 
     main.reply(100);
     assert_eq!(client.await.unwrap().status, 503);
@@ -1299,8 +1305,7 @@ async fn repo_changes_during_a_download() {
         client.read_exact(&mut start).await.unwrap();
 
         let expected = if remove {
-            server.store().remove_repo(&REPO.parse().unwrap()).unwrap();
-            server.mirror.repos_changed().unwrap();
+            server.mirror.remove_repo(&REPO.parse().unwrap()).unwrap();
             404
         } else {
             server.set_sources(&new_main.url);
@@ -1382,14 +1387,18 @@ async fn too_many_searches() {
     let (_state, server) = start("max_searches = 1", None, &main.url, &[]).await;
     let other = "other".parse().unwrap();
     let sources = sources(&main.url, &[]);
-    server.store().db().add_repo(&other, &sources).unwrap();
+    server.mirror.add_repo(&other, sources).unwrap();
 
     let mut slow = server.open("search/1/x").await;
     slow.read_u8().await.unwrap();
     settle().await;
     assert_eq!(server.try_get("search/1/x").await.status, 503);
     assert_eq!(server.status("/repo/other/search/1/x").await, 503);
-    assert_eq!(requests(&main).len(), 1);
+    let requests = requests(&main).into_iter();
+    assert_eq!(
+        requests.filter(|path| path.starts_with("search")).count(),
+        1
+    );
 
     drop(slow);
     let retry = async {
@@ -1400,4 +1409,22 @@ async fn too_many_searches() {
     promptly(retry).await;
     assert_eq!(server.try_get("search/1/broken").await.status, 503);
     assert!(server.try_get("search/1/x").await == expected);
+}
+
+/// They cannot be added, but may be left from an older version.
+#[tokio::test]
+async fn unusable_sources_in_the_database() {
+    let site = Site::new(&["a"], &[]);
+    let main = site.start().await;
+    let mut sources = sources(&main.url, &[]);
+    sources.mirrors.insert("nonsense".to_owned());
+    let (_state, server) = start_with("", &sources, |_| {}).await;
+    assert_eq!(server.try_get(ATTRS).await.status, 200);
+
+    sources.main = "nonsense".to_owned();
+    let (_state, server) = start_with("", &sources, |_| {}).await;
+    assert_eq!(server.try_get(ATTRS).await.status, 503);
+    let error = server.mirror.refresh(&REPO.parse().unwrap()).await;
+    let error = format!("{:#}", error.unwrap_err());
+    assert!(error.contains("invalid source URL \"nonsense\""), "{error}");
 }

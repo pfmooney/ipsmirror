@@ -16,9 +16,10 @@ metadata operations reach it instead of the upstream repository.
 - A repo mirrors a single publisher. For a depot with several, add one repo for
   each, with the publisher in the URL of the source: `http://host/repo/pub`.
   A catalog with packages of several is refused, and the last good one stays.
-- Requests for any other publisher get a 404. As long as there is no catalog, or an
-  empty one, the publisher is not known, and any is accepted: a 404 would be final
-  for clients that only have to wait for the first catalog.
+- Requests for any other publisher get a 404, except for `versions/0`, which is the
+  same for all. As long as there is no catalog, or an empty one, the publisher is
+  not known, and any is accepted: a 404 would be final for clients that only have
+  to wait for the first catalog.
 - Caches may keep responses, but have to ask each time whether they are still
   current. A manifest can be signed again under the same name, and the name of a
   file does not tell how it was compressed.
@@ -177,13 +178,24 @@ fetched in the background at once. The configuration file only has settings of
 the server itself, such as its listen address, state directory, limits and
 timeouts.
 
+While the server runs, it routes requests by a table of the repos in memory, and
+only changes them through the owner of that table. Sources are checked before
+anything is stored. The transaction that commits a change also reads all repos,
+together with a number that increases with each change. The table is then replaced
+by this, unless it already has a higher number. The order in which simultaneous
+changes get there thus does not matter, and no lock is held while the database
+works. Repos that did not change keep their connections, measurements and tasks.
+A change is completed even if the admin command is interrupted. If a stored mirror
+turns out to be unusable, the others and the main source are used without it.
+
 Where the name of a repo equals that of another repo plus one of its publishers,
 the URLs belong to the repo with the longer name.
 
 Pruning is manual, and removes package files to free up space. They are selected
 by package name, age (last access, download, or publish date), size or repo, with
 a dry-run mode. Files also used by packages outside the selection are kept.
-Each file is checked again in the transaction that removes it.
+Each file is checked again in the transaction that removes it. If some cannot be
+deleted from disk, the error says how many of those removed are left.
 Manifests are not pruned, as those in the catalog would be fetched again.
 
 ## Technology

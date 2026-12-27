@@ -18,7 +18,7 @@ use crate::verify::{
 };
 use crate::{
     Budget, Database, Disk, Error, FileFilter, FileId, FileInfo, FileKey, FileWriter, Rejection,
-    Repo, RepoName, Result,
+    Repo, RepoName, Repos, Result,
 };
 
 /// The state of the server: files on disk, and the database about them.
@@ -81,12 +81,12 @@ impl Store {
 
     /// Removes a repository with its catalog and manifests. Package contents
     /// are kept, but may then be [unused](crate::FileFilter::unused).
-    pub fn remove_repo(&self, repo: &RepoName) -> Result<()> {
+    pub fn remove_repo(&self, repo: &RepoName) -> Result<Repos> {
         let _claim = self.claims.claim([Subject::Repo(repo.clone())]);
-        self.db.delete_repo(repo)?;
+        let repos = self.db.delete_repo(repo)?;
         crash_point("rows deleted");
         self.disk.remove_repo(repo);
-        Ok(())
+        Ok(repos)
     }
 }
 
@@ -190,7 +190,8 @@ impl Store {
             removed.extend(deleted);
         }
         if left > 0 {
-            return Err(Error::NotDeleted(left));
+            let removed = removed.len();
+            return Err(Error::NotDeleted { left, removed });
         }
         Ok(removed)
     }

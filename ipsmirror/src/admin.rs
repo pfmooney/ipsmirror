@@ -15,8 +15,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::{MethodRouter, post};
 use axum::{Json, Router};
-use ipsmirror_fetch::parse_source_url;
-use ipsmirror_store::{FileFilter, RepoName, Sources};
+use ipsmirror_store::{FileFilter, Sources};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::net::UnixListener;
@@ -88,53 +87,32 @@ async fn refresh(
 }
 
 fn add_repo(mirror: &Mirror, repo: Repo) -> anyhow::Result<()> {
-    let (name, sources) = parse_repo(&repo)?;
-    mirror.store().db().add_repo(&name, &sources)?;
-    tracing::info!(%name, ?sources, "repository added");
-    // In the background, as the source may not be reachable.
-    mirror.start_refresh(&name)?;
-    Ok(())
+    mirror.add_repo(&repo.name.parse()?, sources(repo))
 }
 
 fn set_repo(mirror: &Mirror, repo: Repo) -> anyhow::Result<()> {
-    let (name, sources) = parse_repo(&repo)?;
-    mirror.store().db().set_sources(&name, &sources)?;
-    tracing::info!(%name, ?sources, "repository changed");
-    mirror.start_refresh(&name)?;
-    Ok(())
+    mirror.set_sources(&repo.name.parse()?, sources(repo))
 }
 
-fn parse_repo(repo: &Repo) -> anyhow::Result<(RepoName, Sources)> {
-    let mirrors = repo.mirrors.iter().map(|url| parse_source_url(url));
-    let sources = Sources {
-        main: parse_source_url(&repo.url)?,
-        mirrors: mirrors.collect::<Result<_, _>>()?,
-    };
-    ensure!(
-        !sources.mirrors.contains(&sources.main),
-        "{} is both the main source and a mirror",
-        sources.main
-    );
-    Ok((repo.name.parse()?, sources))
+fn sources(repo: Repo) -> Sources {
+    Sources {
+        main: repo.url,
+        mirrors: repo.mirrors.into_iter().collect(),
+    }
 }
 
 fn remove_repo(mirror: &Mirror, name: String) -> anyhow::Result<()> {
-    let name = name.parse()?;
-    mirror.store().remove_repo(&name)?;
-    tracing::info!(%name, "repository removed");
-    mirror.repos_changed()?;
-    Ok(())
+    mirror.remove_repo(&name.parse()?)
 }
 
 fn list_repos(mirror: &Mirror, (): ()) -> anyhow::Result<Vec<Repo>> {
-    let repos = mirror.store().db().repos()?.into_iter();
-    Ok(repos
-        .map(|(name, sources)| Repo {
-            name: name.to_string(),
-            url: sources.main,
-            mirrors: sources.mirrors.into_iter().collect(),
-        })
-        .collect())
+    let repos = mirror.repos();
+    let repos = repos.values().map(|live| Repo {
+        name: live.repo.name().to_string(),
+        url: live.repo.sources().main.clone(),
+        mirrors: live.repo.sources().mirrors.iter().cloned().collect(),
+    });
+    Ok(repos.collect())
 }
 
 fn status(mirror: &Mirror, (): ()) -> anyhow::Result<Status> {

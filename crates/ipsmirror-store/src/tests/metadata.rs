@@ -27,34 +27,43 @@ fn modified(file: &File) -> Option<SystemTime> {
 fn repo_sources() {
     let (dir, store, repo) = open_with_repo();
     let other = super::repo("other");
-    let old = store.db().repos().unwrap().remove(&repo).unwrap();
-    assert_eq!(old, sources("http://main", &["http://mirror"]));
+    let current = |store: &Store| {
+        let repos = store.db().repos().unwrap().by_name.into_iter();
+        repos
+            .map(|(name, repo)| (name, repo.sources().clone()))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let old = sources("http://main", &["http://mirror"]);
+    assert_eq!(current(&store), [(repo.clone(), old.clone())].into());
     let new = sources("http://new", &["http://b", "http://a"]);
     let error = store.db().add_repo(&repo, &new).unwrap_err();
     assert!(matches!(error, Error::RepoExists(name) if name == repo));
     let error = store.db().set_sources(&other, &new).unwrap_err();
     assert!(matches!(error, Error::UnknownRepo(_)));
-    assert_eq!(store.db().repos().unwrap()[&repo], old);
+    assert_eq!(current(&store)[&repo], old);
 
     let catalog = Catalog::new(&[package(A1, &manifest(A1, &[]))]);
     catalog.put(&store, &repo).unwrap();
     put_package(&store, &repo, A1, &[]);
-    store.db().set_sources(&repo, &new).unwrap();
+    let first = store.db().set_sources(&repo, &new).unwrap();
     let alone = sources("http://main", &[]);
-    store.db().add_repo(&other, &alone).unwrap();
+    let second = store.db().add_repo(&other, &alone).unwrap();
+    assert!(second.number > first.number);
+    assert_eq!((first.by_name.len(), second.by_name.len()), (1, 2));
     drop(store);
     let store = Store::open(dir.path(), true).unwrap();
-    let repos = store.db().repos().unwrap();
-    assert_eq!(repos, [(repo.clone(), new), (other.clone(), alone)].into());
+    assert_eq!(
+        current(&store),
+        [(repo.clone(), new), (other.clone(), alone)].into()
+    );
     assert_eq!(attrs(&store, &repo).unwrap(), catalog.attrs);
     assert_eq!(store.db().status().unwrap().repos[0].manifests, 1);
 
-    store.remove_repo(&other).unwrap();
-    store.remove_repo(&repo).unwrap();
-    assert!(store.db().repos().unwrap().is_empty());
+    drop(store.remove_repo(&other).unwrap());
+    assert!(store.remove_repo(&repo).unwrap().by_name.is_empty());
     // The old mirrors do not come back.
     add_empty_repo(&store, "os/core");
-    assert_eq!(store.db().repos().unwrap()[&repo], old);
+    assert_eq!(current(&store)[&repo], old);
 }
 
 #[test]
@@ -345,7 +354,7 @@ fn set_up_shared_files(store: &Store, repo: &RepoName, other: &RepoName) -> [Pay
     for (payload, content) in payloads.iter().zip(contents) {
         put_file(store, &temporary, payload, content).unwrap();
     }
-    store.remove_repo(&temporary).unwrap();
+    drop(store.remove_repo(&temporary).unwrap());
 
     let [only_a, both, both_repos, _unused, differing, undated] = payloads.clone();
     let mut different_bytes = differing.clone();
@@ -491,7 +500,7 @@ fn removal() {
         [(&repo, 2, 4, 11), (&other, 2, 2, 9)]
     );
 
-    store.remove_repo(&repo).unwrap();
+    drop(store.remove_repo(&repo).unwrap());
     assert!(matches!(
         store.remove_repo(&repo),
         Err(Error::UnknownRepo(_))
@@ -530,7 +539,7 @@ fn outdated_repos() {
         let (store, name) = (store.clone(), name.clone());
         let mut action: Box<dyn FnOnce()> = Box::new(move || {
             let sources = sources("http://new", &[]);
-            store.db().set_sources(&name, &sources).unwrap();
+            drop(store.db().set_sources(&name, &sources).unwrap());
         });
         for _ in 0..index {
             action = Box::new(|| at_next_point(action));
@@ -551,14 +560,14 @@ fn outdated_repos() {
             change_at_point(index);
             check(put(&repos[0]));
             repos.insert(0, current(&store, &name));
-            assert!(repos[0].version() > repos[1].version());
+            assert!(repos[0].version > repos[1].version);
         }
     }
     assert_eq!(*repos[0].sources(), sources("http://new", &[]));
 
-    store.remove_repo(&name).unwrap();
+    drop(store.remove_repo(&name).unwrap());
     let new = current(&store, &add_empty_repo(&store, name.as_str()));
-    assert!(new.version() > repos[0].version());
+    assert!(new.version > repos[0].version);
     for repo in repos {
         check(put_catalog(&repo));
         check(put_manifest(&repo));

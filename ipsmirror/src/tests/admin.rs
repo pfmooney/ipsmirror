@@ -136,9 +136,10 @@ async fn status() {
     assert_eq!(admin.ok("status").await, "files in total:  0 (0 bytes)\n");
 
     let store = admin.server.store();
-    let repo = add_repo(store, REPO);
+    let [repo, failing] = [REPO, "x"].map(|name| name.parse().unwrap());
+    admin.ok(&format!("repo add {REPO} http://main")).await;
+    admin.ok("repo add x http://main").await;
     fill(store, &repo);
-    let failing = add_repo(store, "x");
     for (repo, result) in [(&repo, Ok(())), (&failing, Err("no luck"))] {
         let repo = store.db().repo(repo).unwrap();
         store.db().record_refresh(&repo, result).unwrap();
@@ -220,7 +221,7 @@ async fn server_with_files() -> AdminServer {
     );
     add_package(&store, &b, "pkg://p/lib/new@1,5.11-1:29990101T000000Z", 30);
     add_package(&store, &removed, "pkg://p/x@1,5.11-1:20200101T000000Z", 40);
-    store.remove_repo(&removed).unwrap();
+    drop(store.remove_repo(&removed).unwrap());
     drop(store);
 
     let days_ago = |days: u64| {
@@ -376,7 +377,7 @@ async fn catalogs_are_fetched() {
     admin.ok(&format!("refresh {REPO}")).await;
     assert_eq!(checks(), before + 1);
 
-    let live = Arc::downgrade(&admin.server.mirror.live(&REPO.parse().unwrap()).unwrap());
+    let live = Arc::downgrade(&admin.server.mirror.repos()[&REPO.parse().unwrap()]);
     admin.ok(&format!("repo remove {REPO}")).await;
     until(|| live.strong_count() == 0).await;
 }
