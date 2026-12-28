@@ -1,0 +1,14 @@
+set name=pkg.fmri value=pkg://test/pa/example_pkg@1.0,5.11-0:20261022T123735Z
+dir group=bin mode=0755 owner=root path=bin
+dir group=bin mode=0755 owner=root path=bin/example_dir
+dir group=bin mode=0755 owner=root path=usr/lib/python3.9/vendor-packages/OpenSSL
+file a686473102ba73bd7920fc0ab1d97e00a24ed704 chash=f88920ce1f61db185d127ccb32dc8cf401ae7a83 group=bin mode=0555 owner=root path=bin/example_path pkg.content-hash=file:sha512t_256:e4e6f08153d331ec pkg.content-hash=gzip:sha512t_256:98026acb06f550ed pkg.csize=30 pkg.size=12
+link mediator=example mediator-implementation=unladen-swallow mediator-version=7.0 path=bin/exlink target=/bin/example_path
+set name=com.sun.service.incorporated_changes value="6556919 6627937"
+set name=com.sun.service.random_test value=42 value=79
+set name=com.sun.service.bug_ids value=4641790 value=4725245 value=4851433 value=6556919 value=6627937
+set name=com.sun.service.keywords value="sort null -n -m -t sort 0x86 separator"
+set name=description value="FOOO bAr O OO OOO" value="whee fun"
+set name=weirdness value="] [ * ?"
+set name=org.opensolaris.smf.fmri value=svc:/milestone/multi-user-server:default
+depend fmri=pkg:/SUNWcsl@0.5.11-0.89 type=require

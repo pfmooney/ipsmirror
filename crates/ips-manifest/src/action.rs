@@ -66,19 +66,19 @@ impl Action {
         self.values(key).next()
     }
 
-    /// Name and first value of the package attribute defined by a `set` action.
-    pub(crate) fn as_attribute(&self) -> Option<(&str, &str)> {
+    /// Name and values of the package attribute defined by a `set` action.
+    pub fn as_attribute(&self) -> Option<(&str, impl Iterator<Item = &str>)> {
         if self.kind != "set" {
             return None;
         }
-        if let (Some(name), Some(value)) = (self.value("name"), self.value("value")) {
-            return Some((name, value));
+        if let (Some(name), Some(_)) = (self.value("name"), self.value("value")) {
+            return Some((name, self.values("value")));
         }
         // `set name=foo value=bar` can be shortened to `set foo=bar`.
-        let (name, value) = self.attrs().next()?;
+        let (name, _) = self.attrs().next()?;
         self.attrs()
             .all(|(key, _)| key == name)
-            .then_some((name, value))
+            .then(|| (name, self.values(name)))
     }
 }
 

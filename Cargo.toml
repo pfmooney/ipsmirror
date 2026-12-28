@@ -13,6 +13,7 @@ publish = false
 ips-types = { path = "crates/ips-types" }
 ips-manifest = { path = "crates/ips-manifest" }
 ips-catalog = { path = "crates/ips-catalog" }
+ips-search = { path = "crates/ips-search" }
 ipsmirror-store = { path = "crates/ipsmirror-store" }
 ipsmirror-fetch = { path = "crates/ipsmirror-fetch" }
 

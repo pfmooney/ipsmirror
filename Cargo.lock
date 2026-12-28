@@ -767,6 +767,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ips-search"
+version = "0.1.0"
+dependencies = [
+ "ips-manifest",
+ "ips-types",
+ "percent-encoding",
+ "thiserror",
+]
+
+[[package]]
 name = "ips-types"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,22 @@
+# Spellings and mistakes that are rare in real manifests.
+set name=pkg.fmri value=pkg:/odd@2.0:20261023T123735Z
+set description="Image Packaging System"
+set name=info.classification value="org.opensolaris.category.2008:Applications/Sound and Video" value=Developer/C
+set name=quoted value="it's a \"test\" \\ here" value='say "hi"'
+set name=joined value="foo" "bar baz" 'qu'"ux"
+set name=unicode value="Café İstanbul ΑΣ.α" value=scheme:ΑΣ
+set name=fmri value=pkg:/some/thing@1.5
+set name=none value=""
+malformed line
+file path=
+unknown foo=bar
+file abc123 path="unique/with a space" mode=0444
+file abc124 path=/usr/bin/gmake mode=0444
+dir path=badfoo/ mode=0755
+depend fmri=pkg://other/example_pkg@1.0 fmri=pkg:///space_pkg type=require-any
+driver alias=pci8086,10d3 alias=pci8086,10ea name=e1000g perms="* 0666 root sys"
+legacy pkg=SUNWgmake name="gmake - GNU make"
+license 77aabb license=SUNWgmake.copyright
+user username=fozzie group=bar
+group groupname=bar
+signature 0466a2 algorithm=rsa-sha256 value=70242c

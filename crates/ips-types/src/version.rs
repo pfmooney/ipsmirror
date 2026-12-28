@@ -68,6 +68,15 @@ pub struct Version {
 }
 
 impl Version {
+    /// The version of the component itself, such as `1.15`.
+    pub fn release(&self) -> impl fmt::Display {
+        &self.release
+    }
+
+    pub fn build_release(&self) -> impl fmt::Display {
+        &self.build_release
+    }
+
     /// The time of publication.
     pub fn timestamp(&self) -> Option<Timestamp> {
         self.timestamp
@@ -149,6 +158,13 @@ mod tests {
         ] {
             assert_eq!(version(s).to_string(), s);
         }
+    }
+
+    #[test]
+    fn parts() {
+        let version = version("1.0,5.12-2");
+        assert_eq!(version.release().to_string(), "1.0");
+        assert_eq!(version.build_release().to_string(), "5.12");
     }
 
     #[test]

@@ -1,0 +1,20 @@
+[package]
+name = "ips-search"
+description = "Search in IPS package manifests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+ips-manifest.workspace = true
+ips-types.workspace = true
+percent-encoding.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

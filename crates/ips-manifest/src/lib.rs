@@ -77,7 +77,7 @@ impl Manifest {
             .rev()
             .filter_map(Action::as_attribute)
             .find(|(n, _)| *n == name)
-            .map(|(_, value)| value)
+            .and_then(|(_, mut values)| values.next())
     }
 
     /// The package this manifest belongs to, if it says so.
