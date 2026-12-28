@@ -26,6 +26,7 @@ futures-util = { version = "0.3", default-features = false }
 httpdate = "1"
 hyper = { version = "1", default-features = false }
 hyper-util = { version = "0.1", default-features = false }
+libc = "0.2"
 percent-encoding = "2.3"
 # Without gzip, deflate, brotli and zstd, as files must arrive unchanged.
 reqwest = { version = "0.13", default-features = false }

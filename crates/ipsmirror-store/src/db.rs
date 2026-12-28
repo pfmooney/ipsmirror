@@ -21,6 +21,7 @@ use rusqlite::{
     Connection, ErrorCode, OptionalExtension, Row, Transaction, TransactionBehavior, params,
 };
 
+use crate::verify::ATTRS;
 use crate::{Error, RepoName, Result};
 
 pub(crate) use packages::ManifestRow;
@@ -189,6 +190,11 @@ impl Database {
         let mut query = conn.prepare("SELECT name, catalog FROM repo")?;
         let repos = query.query_map([], |row| Ok((parsed(row, "name")?, row.get("catalog")?)))?;
         Ok(repos.collect::<Result<_, _>>()?)
+    }
+
+    /// Whether the packages of a catalog are known. Its files may be damaged.
+    pub fn has_catalog(&self, repo: &RepoName) -> Result<bool> {
+        Ok(self.catalog_file(repo, ATTRS)?.is_some())
     }
 
     /// The number of the current catalog, and the size of one of its files.

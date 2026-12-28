@@ -44,6 +44,8 @@ pub struct Site {
     names: Vec<String>,
     files: Vec<Vec<u8>>,
     has_file_sizes: bool,
+    /// More lines for each manifest.
+    pub actions: String,
 }
 
 impl Site {
@@ -52,6 +54,7 @@ impl Site {
             names: names.iter().map(ToString::to_string).collect(),
             files: files.iter().map(|file| file.to_vec()).collect(),
             has_file_sizes: true,
+            actions: String::new(),
         }
     }
 
@@ -66,10 +69,11 @@ impl Site {
             }
             text += "\n";
         }
+        text += &self.actions;
         text.into_bytes()
     }
 
-    fn base(&self) -> Vec<u8> {
+    pub fn base(&self) -> Vec<u8> {
         let package = |name: &String| {
             let hash = sha1(&self.manifest(name));
             let version = json!({"version": "1,5.11:20260101T000000Z", "signature-sha-1": hash});
@@ -127,7 +131,7 @@ fn sources(main: &str, mirrors: &[&FakeServer]) -> Sources {
 }
 
 /// Starts a server for `REPO`, which already has the metadata of `site`.
-async fn start(
+pub async fn start(
     settings: &str,
     site: Option<&Site>,
     main: &str,
@@ -187,14 +191,14 @@ impl Unreachable {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-struct Outcome {
-    status: u16,
+pub struct Outcome {
+    pub status: u16,
     /// `None` if the response was aborted, so that clients know.
-    body: Option<Vec<u8>>,
+    pub body: Option<Vec<u8>>,
 }
 
 impl Outcome {
-    fn complete(body: &[u8]) -> Self {
+    pub fn complete(body: &[u8]) -> Self {
         Self {
             status: 200,
             body: Some(body.to_vec()),
@@ -202,10 +206,16 @@ impl Outcome {
     }
 }
 
+/// In bytes.
+const MAX_REPLY: u64 = 256 * 1024 * 1024;
+
 /// Reads what is left of a response, whose first bytes were read before.
-async fn finish(mut connection: TcpStream, mut reply: Vec<u8>) -> Outcome {
+pub async fn finish(connection: TcpStream, mut reply: Vec<u8>) -> Outcome {
+    // Some searches have more results than fit into memory.
+    let mut connection = connection.take(MAX_REPLY);
     let end = timeout(Duration::from_secs(60), connection.read_to_end(&mut reply));
     let ended = end.await.expect("response does not end").is_ok();
+    assert!(connection.limit() > 0, "response is too long");
     let length = reply.windows(4).position(|end| end == b"\r\n\r\n").unwrap();
     let body = reply.split_off(length + 4);
     let head = String::from_utf8(reply).unwrap().to_lowercase();
@@ -239,7 +249,7 @@ fn unchunk(mut data: &[u8]) -> Option<Vec<u8>> {
 }
 
 impl TestServer {
-    async fn open(&self, path: &str) -> TcpStream {
+    pub async fn open(&self, path: &str) -> TcpStream {
         let mut connection = self.connect().await;
         let path = format!("/repo/{REPO}/{path}");
         send(&mut connection, "GET", &path, "Connection: close\r\n").await;
@@ -247,7 +257,7 @@ impl TestServer {
     }
 
     /// Unlike `get`, this copes with aborted responses.
-    async fn try_get(&self, path: &str) -> Outcome {
+    pub async fn try_get(&self, path: &str) -> Outcome {
         finish(self.open(path).await, Vec::new()).await
     }
 
@@ -321,12 +331,12 @@ pub async fn until(condition: impl Fn() -> bool) {
 }
 
 /// Gives something that must not happen the time to do so.
-async fn settle() {
+pub async fn settle() {
     sleep(Duration::from_millis(30)).await;
 }
 
 /// Fails if this has to wait for a timeout.
-async fn promptly<T>(future: impl Future<Output = T>) -> T {
+pub async fn promptly<T>(future: impl Future<Output = T>) -> T {
     let limit = Duration::from_millis(4500);
     timeout(limit, future).await.expect("takes too long")
 }
@@ -834,7 +844,7 @@ async fn one_publisher_per_repo() {
         }
         let requests = requests(&main);
         assert_eq!(requests.iter().filter(|path| **path == prefixed).count(), 1);
-        for path in [ATTRS, &path, "search/1/x"] {
+        for path in [ATTRS, &path, "search/1/False_2_None_None_x"] {
             let path = format!("{other}/{path}");
             assert_eq!(server.try_get(&path).await.status, 404, "{path}");
         }
@@ -1349,7 +1359,8 @@ async fn queued_downloads_do_not_open_files() {
 #[tokio::test]
 async fn sources_change_while_fetching_manifests() {
     let (_state, server, main, _) = start_fetching_manifests().await;
-    server.set_sources(&Unreachable::new().url).await;
+    let down = Unreachable::new();
+    server.set_sources(&down.url).await;
     main.reply(100);
     settle().await;
     assert!(requests(&main).len() < 10);
@@ -1408,7 +1419,7 @@ async fn offline() {
         (&manifest_path("a"), 200),
         (&file_path(SMALL), 503),
         (&file_path(b"unknown"), 404),
-        ("search/1/x", 503),
+        ("search/1/False_2_None_None_x", 200),
     ] {
         assert_eq!(server.try_get(path).await.status, status, "{path}");
     }
@@ -1508,83 +1519,6 @@ async fn shutdown_during_a_download() {
     settle().await;
     skip(SHUTDOWN_TIMEOUT.as_secs()).await;
     promptly(server.task).await.unwrap().unwrap();
-}
-
-#[tokio::test]
-async fn searches() {
-    let main = FakeServer::start(|path| match path {
-        "/repo/search/1/False_2_None_None_a%2Fb" => {
-            Reply::ok("results").header("Content-Type", "text/plain; charset=utf-8")
-        }
-        "/repo/search/1/x?y=z" => Reply::ok("x").without_length(),
-        "/repo/search/1/none" => Reply::status(204),
-        "/repo/search/1/truncated" => Reply::ok("results").truncated(),
-        "/repo/search/1/broken" => Reply::status(500),
-        _ => Reply::status(400),
-    })
-    .await;
-    let (_state, server) = start("", None, &main.url, &[]).await;
-    let path = format!("/repo/{REPO}/omnios/search/1/False_2_None_None_a%2Fb");
-    let reply = server.request("GET", &path, "Connection: close\r\n").await;
-    assert_eq!((reply.status, &*reply.body), (200, &b"results"[..]));
-    assert_eq!(
-        reply.header("content-type"),
-        Some("text/plain; charset=utf-8")
-    );
-    assert_eq!(reply.header("cache-control"), Some(CACHE_CONTROL));
-
-    let empty = Some(Vec::new());
-    for (query, status, body) in [
-        ("x?y=z", 200, Some(b"x".to_vec())),
-        ("none", 204, empty.clone()),
-        ("truncated", 503, empty.clone()),
-        ("broken", 503, empty.clone()),
-        ("wrong", 400, empty.clone()),
-        ("../../../x", 400, empty.clone()),
-    ] {
-        let outcome = server.try_get(&format!("search/1/{query}")).await;
-        assert_eq!(outcome, Outcome { status, body }, "{query}");
-    }
-    let down = Unreachable::new();
-    let (_state, server) = start("", None, &down.url, &[]).await;
-    assert_eq!(server.try_get("search/1/x").await.status, 503);
-}
-
-#[tokio::test]
-async fn too_many_searches() {
-    // More than fits into socket buffers.
-    let results = vec![b'x'; 12 << 20];
-    let expected = Outcome::complete(&results);
-    let main = FakeServer::start(move |path| match path {
-        "/repo/search/1/x" => Reply::ok(results.clone()),
-        _ => Reply::status(500),
-    })
-    .await;
-    let (_state, server) = start("max_searches = 1", None, &main.url, &[]).await;
-    let other = "other".parse().unwrap();
-    let sources = sources(&main.url, &[]);
-    server.mirror.add_repo(&other, sources).await.unwrap();
-
-    let mut slow = server.open("search/1/x").await;
-    slow.read_u8().await.unwrap();
-    settle().await;
-    assert_eq!(server.try_get("search/1/x").await.status, 503);
-    assert_eq!(server.status("/repo/other/search/1/x").await, 503);
-    let requests = requests(&main).into_iter();
-    assert_eq!(
-        requests.filter(|path| path.starts_with("search")).count(),
-        1
-    );
-
-    drop(slow);
-    let retry = async {
-        while server.try_get("search/1/x").await != expected {
-            settle().await;
-        }
-    };
-    promptly(retry).await;
-    assert_eq!(server.try_get("search/1/broken").await.status, 503);
-    assert!(server.try_get("search/1/x").await == expected);
 }
 
 /// They cannot be added, but may be left from an older version.
@@ -1687,7 +1621,8 @@ async fn new_sources_end_failing_background_requests() {
     let settings = "max_requests_per_source = 2";
     let (_state, server) = start_with_catalog(settings, &site, &main).await;
     until(|| !requests(&main).is_empty()).await;
-    server.set_sources(&Unreachable::new().url).await;
+    let down = Unreachable::new();
+    server.set_sources(&down.url).await;
     main.reply(100);
     settle().await;
     assert!(requests(&main).len() <= 2);

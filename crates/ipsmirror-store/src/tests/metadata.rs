@@ -197,6 +197,12 @@ fn manifest_life_cycle() {
         .put(&store, &repo)
         .unwrap();
     assert_eq!(missing(), std::slice::from_ref(&old));
+    let current_manifests = || {
+        let list = |publisher| store.catalog_manifests(&repo, publisher).unwrap();
+        assert_eq!(list(Some("other")).count(), 0);
+        let read = |(_, file): (_, Result<Option<File>>)| file.unwrap().map(read);
+        list(None).map(read).collect::<Vec<_>>()
+    };
     let short_fmri = "a@1,5.11:20260101T000000Z".parse().unwrap();
     let find = || store.find_manifest(&repo, &short_fmri).unwrap();
     let listed = store.db().catalog_package(&repo, &short_fmri).unwrap();
@@ -210,6 +216,7 @@ fn manifest_life_cycle() {
     let found = find().unwrap();
     assert_eq!(modified(&found), Some(UNIX_EPOCH + MODIFIED));
     assert_eq!(read(found), text);
+    assert_eq!(current_manifests(), [Some(text.clone())]);
 
     // The same version was signed again upstream.
     let new_text = [&text[..], b"set name=x value=y\n"].concat();
@@ -219,6 +226,7 @@ fn manifest_life_cycle() {
         .unwrap();
     assert_eq!(missing(), std::slice::from_ref(&new));
     assert!(find().is_none());
+    assert_eq!(current_manifests(), []);
     store
         .put_manifest(&current(&store, &repo), &new, written(&store, &new_text))
         .unwrap();
@@ -228,12 +236,14 @@ fn manifest_life_cycle() {
         .put_manifest(&current(&store, &repo), &old, written(&store, &text))
         .unwrap();
     assert_eq!(read(find().unwrap()), new_text);
+    assert_eq!(current_manifests(), [Some(new_text)]);
     assert!(missing().is_empty());
 
     // What vanishes from the catalog stays available.
     Catalog::new(&[]).put(&store, &repo).unwrap();
     assert!(missing().is_empty());
     assert!(find().is_some());
+    assert_eq!(current_manifests(), []);
     check_invariants(&store);
 
     let on_disk = store.disk().manifests().unwrap().next().unwrap().unwrap();

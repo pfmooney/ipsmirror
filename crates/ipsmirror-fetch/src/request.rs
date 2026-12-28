@@ -15,9 +15,6 @@ pub enum Request {
     Manifest(Fmri),
     /// The only kind that mirrors offer too.
     File(ContentHash),
-    /// Path and query string below `search/`, percent-encoded, as sent by the
-    /// client.
-    Search(String),
 }
 
 impl fmt::Display for Request {
@@ -27,7 +24,6 @@ impl fmt::Display for Request {
             Self::Catalog(name) => write!(f, "catalog/1/{name}"),
             Self::Manifest(fmri) => write!(f, "manifest/0/{}", fmri.to_url_segment()),
             Self::File(hash) => write!(f, "file/1/{hash}"),
-            Self::Search(query) => write!(f, "search/{query}"),
         }
     }
 }

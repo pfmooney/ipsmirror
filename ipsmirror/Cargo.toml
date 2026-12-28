@@ -16,9 +16,12 @@ httpdate.workspace = true
 hyper = { workspace = true, features = ["client", "http1"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 ips-catalog.workspace = true
+ips-search.workspace = true
 ips-types.workspace = true
 ipsmirror-fetch.workspace = true
 ipsmirror-store.workspace = true
+libc.workspace = true
+percent-encoding.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 socket2.workspace = true

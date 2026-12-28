@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::Context;
 use axum::Router;
-use axum::body::{Body, Bytes};
+use axum::body::Body;
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::header::{
     CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH,
@@ -22,19 +22,21 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::serve::ListenerExt;
-use futures_util::TryStreamExt;
+use futures_util::{StreamExt, TryStreamExt, stream};
+use ips_search::Query;
 use ips_types::Fmri;
-use ipsmirror_fetch::Error as FetchError;
 use ipsmirror_store::Error;
+use percent_encoding::percent_decode_str;
 use serde_json::{Map, json};
 use socket2::{SockRef, TcpKeepalive};
 use tokio::net::TcpListener;
-use tokio::sync::{OwnedSemaphorePermit, oneshot};
+use tokio::sync::oneshot;
 use tokio_util::io::ReaderStream;
 
 use crate::download::Attempt;
 use crate::mirror::{ATTRS, Item, LiveRepo, Mirror, Progress, blocking};
 use crate::path::{Endpoint, Target, VERSIONS};
+use crate::search::Results;
 
 /// How long requests can take to finish after a shutdown was requested.
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -159,7 +161,9 @@ async fn respond(
         Answer::Ready(response) => return Ok(response),
         Answer::NotFound => StatusCode::NOT_FOUND,
         Answer::AfterRefresh(_) => StatusCode::SERVICE_UNAVAILABLE,
-        Answer::Search(repo, query) => return Ok(search(mirror, &repo, query).await),
+        Answer::Search(repo, publisher, query) => {
+            return Ok(search(mirror, repo, publisher, query).await);
+        }
         Answer::Fetch(repo, item) => {
             let mut progress = repo.fetch(item);
             let progress = progress.wait_for(|progress| match progress {
@@ -199,7 +203,8 @@ enum Answer {
     /// The catalog is needed, but may be outdated, or there is none.
     AfterRefresh(Arc<LiveRepo>),
     Fetch(Arc<LiveRepo>, Item),
-    Search(Arc<LiveRepo>, String),
+    /// Of the packages of a publisher, if one was requested.
+    Search(Arc<LiveRepo>, Option<String>, Query),
 }
 
 fn answer(
@@ -273,10 +278,16 @@ fn answer(
             };
             (file, FILE)
         }
-        Endpoint::Search(path) => {
-            let query = uri.query().map(|query| format!("?{query}"));
-            let query = format!("{path}{}", query.unwrap_or_default());
-            return Ok(Answer::Search(live.clone(), query));
+        Endpoint::Search(query) => {
+            let query = percent_decode_str(query).decode_utf8().ok();
+            // A `?` that is not escaped would cut off a part of it.
+            let query = query.filter(|_| uri.query().is_none());
+            return Ok(match query.and_then(|query| query.parse().ok()) {
+                None => Answer::Ready(StatusCode::BAD_REQUEST.into_response()),
+                // Its files are not needed, and may be damaged.
+                Some(_) if !store.db().has_catalog(repo)? => Answer::AfterRefresh(live.clone()),
+                Some(query) => Answer::Search(live.clone(), target.publisher.clone(), query),
+            });
         }
     };
     let response = stored(file, content_type, uri, headers);
@@ -292,46 +303,30 @@ fn incoming(attempt: Attempt) -> Response {
     (headers, size, Body::from_stream(attempt.content())).into_response()
 }
 
-/// Search results, which count as a search until they are sent.
-struct Results {
-    content: Vec<u8>,
-    _permit: OwnedSemaphorePermit,
-}
-
-impl AsRef<[u8]> for Results {
-    fn as_ref(&self) -> &[u8] {
-        &self.content
-    }
-}
-
-async fn search(mirror: &Mirror, repo: &LiveRepo, query: String) -> Response {
+/// Searches in the stored manifests. The status depends on whether anything is
+/// found, so this waits for the first results.
+async fn search(
+    mirror: &Mirror,
+    repo: Arc<LiveRepo>,
+    publisher: Option<String>,
+    query: Query,
+) -> Response {
     let Ok(permit) = mirror.searches.clone().try_acquire_owned() else {
         tracing::warn!("too many searches");
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    match repo.search(query).await {
-        Ok(results) => {
-            let content_type = results.content_type.map(|value| [(CONTENT_TYPE, value)]);
-            // Unlike a body, which is dropped before its last piece was sent.
-            let content = Bytes::from_owner(Results {
-                content: results.content,
-                _permit: permit,
-            });
-            (results.status, content_type, content).into_response()
-        }
-        // Clients distinguish these.
-        Err(FetchError::Status { status, .. }) if status.is_client_error() => {
-            status.into_response()
-        }
-        Err(FetchError::RequestPath(_)) => StatusCode::BAD_REQUEST.into_response(),
-        Err(error) => {
-            if !matches!(error, FetchError::NoSource(_)) {
-                let error = ips_types::WithCauses(&error);
-                tracing::warn!(%error, "cannot search");
-            }
-            StatusCode::SERVICE_UNAVAILABLE.into_response()
-        }
-    }
+    let mut results = Results::new(repo, publisher, query, permit);
+    let first = match results.next().await {
+        Ok(Some(first)) => first,
+        Ok(None) => return StatusCode::NO_CONTENT.into_response(),
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let first = stream::iter([ips_search::HEADER.to_owned(), first]).map(Ok::<_, io::Error>);
+    let others = stream::try_unfold(results, |mut results| async {
+        let next = results.next().await?;
+        Ok(next.map(|next| (next, results)))
+    });
+    generated(TEXT, Body::from_stream(first.chain(others)))
 }
 
 /// Without origins and mirrors, clients keep using the server they asked.

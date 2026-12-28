@@ -14,8 +14,7 @@ mod fetch;
 mod request;
 mod source;
 
-pub use reqwest::StatusCode;
-pub use reqwest::header::HeaderValue;
+use reqwest::StatusCode;
 
 pub use fetch::{Client, Fetch, Response, Upstream};
 pub use request::{Priority, Request, Size};

@@ -90,16 +90,29 @@ impl Database {
                     AND p.manifest_sha1 = ifnull(c.manifest_sha1, p.manifest_sha1)
                 ORDER BY (c.repo_id IS NOT NULL) DESC",
             )?
-            .query_row(lookup_params(&conn, repo, fmri)?, |row| {
-                Ok(ManifestRow {
-                    id: row.get("id")?,
-                    fmri: super::fmri(row)?,
-                    size: row.get("manifest_size")?,
-                    sha1: parsed(row, "manifest_sha1")?,
-                })
-            })
+            .query_row(lookup_params(&conn, repo, fmri)?, manifest_row)
             .optional()?;
         Ok(row)
+    }
+
+    /// The stored manifests of all packages in the current catalog, ordered by
+    /// package, without those that differ from what the catalog says. If a
+    /// publisher is given, all others are left out.
+    pub(crate) fn catalog_manifests(
+        &self,
+        repo: &RepoName,
+        publisher: Option<&str>,
+    ) -> Result<Vec<ManifestRow>> {
+        let conn = self.lock();
+        let mut query = conn.prepare_cached(
+            "SELECT p.* FROM catalog_package c
+            JOIN package p USING (repo_id, stem, version, publisher)
+            WHERE c.repo_id = ?1 AND c.publisher = ifnull(?2, c.publisher)
+                AND p.manifest_sha1 = ifnull(c.manifest_sha1, p.manifest_sha1)
+            ORDER BY c.stem, c.version",
+        )?;
+        let rows = query.query_map(params![repo_id(&conn, repo)?, publisher], manifest_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Atomically replaces any existing manifest row for `fmri` with `manifest`,
@@ -187,6 +200,16 @@ fn package(row: &Row) -> rusqlite::Result<Package> {
     Ok(Package {
         fmri: fmri(row)?,
         manifest_digest: digest.transpose().map_err(conversion_error)?,
+    })
+}
+
+/// Reads a row of `package`.
+fn manifest_row(row: &Row) -> rusqlite::Result<ManifestRow> {
+    Ok(ManifestRow {
+        id: row.get("id")?,
+        fmri: fmri(row)?,
+        size: row.get("manifest_size")?,
+        sha1: parsed(row, "manifest_sha1")?,
     })
 }
 

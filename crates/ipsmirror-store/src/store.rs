@@ -330,6 +330,26 @@ impl Store {
         }
         Ok(file)
     }
+
+    /// Opens the stored manifests of all packages in the current catalog, one
+    /// after the other, ordered by package. The file is `None` if it was removed
+    /// or replaced meanwhile, or has another size. If a publisher is given, there
+    /// are none unless it is that of the catalog.
+    ///
+    /// The database is only used at the start.
+    pub fn catalog_manifests(
+        &self,
+        repo: &RepoName,
+        publisher: Option<&str>,
+    ) -> Result<impl Iterator<Item = (Fmri, Result<Option<File>>)>> {
+        let rows = self.db.catalog_manifests(repo, publisher)?;
+        Ok(rows.into_iter().map(move |row| {
+            let file = self
+                .disk
+                .open_manifest(repo, &row.fmri, &row.sha1, row.size);
+            (row.fmri, file)
+        }))
+    }
 }
 
 /// Catalogs

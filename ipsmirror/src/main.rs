@@ -12,6 +12,7 @@ mod download;
 mod logging;
 mod mirror;
 mod path;
+mod search;
 mod server;
 #[cfg(test)]
 mod tests;

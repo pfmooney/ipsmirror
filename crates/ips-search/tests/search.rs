@@ -282,3 +282,13 @@ fn invalid_queries() {
         }
     }
 }
+
+#[test]
+fn huge_actions_are_skipped() {
+    let query: Query = "False_2_None_None_x".parse().unwrap();
+    let fmri = "a@1".parse().unwrap();
+    for (padding, found) in [(1_000_000, 1), (1 << 20, 0)] {
+        let manifest = format!("dir path=x comment={}\n", "y".repeat(padding));
+        assert_eq!(query.search(&fmri, manifest.lines()).count(), found);
+    }
+}

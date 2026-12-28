@@ -149,16 +149,8 @@ impl Source {
     }
 
     pub fn url(&self, request: &Request) -> Result<Url, Error> {
-        let path = request.to_string();
-        let operation = path.split('/').next().unwrap_or_default();
-        // Parsing resolves "..", which a search from a client may contain.
-        Url::parse(&format!("{}/{path}", self.base))
-            .ok()
-            .filter(|url| {
-                url.as_str()
-                    .starts_with(&format!("{}/{operation}/", self.base))
-            })
-            .ok_or(Error::RequestPath(path))
+        Url::parse(&format!("{}/{request}", self.base))
+            .map_err(|_| Error::RequestPath(request.to_string()))
     }
 
     /// Waits until the limits for this source and in total allow a request.

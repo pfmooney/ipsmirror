@@ -37,7 +37,7 @@ pub enum Endpoint {
     /// Has a version, and the publisher from the path.
     Manifest(Fmri),
     File(ContentHash),
-    /// The path below `search/`, percent-encoded.
+    /// The query, percent-encoded.
     Search(String),
 }
 
@@ -102,7 +102,7 @@ impl Endpoint {
                 Self::Manifest(Fmri::new(effective_publisher, fmri.stem(), Some(version)).ok()?)
             }
             ("file", "0" | "1", hash) => Self::File(hash.parse().ok()?),
-            ("search", "1", query) => Self::Search(format!("1/{query}")),
+            ("search", "1", query) => Self::Search(query.to_owned()),
             _ => return None,
         })
     }

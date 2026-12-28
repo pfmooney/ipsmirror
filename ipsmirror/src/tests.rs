@@ -7,6 +7,7 @@
 
 mod admin;
 mod mirroring;
+mod search;
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -211,7 +212,7 @@ impl Reply {
             head: String::from_utf8(head).unwrap(),
             body: Vec::new(),
         };
-        if !is_head && reply.status != 304 {
+        if !is_head && !matches!(reply.status, 204 | 304) {
             let size = reply.header("content-length").unwrap().parse().unwrap();
             reply.body.resize(size, 0);
             connection.read_exact(&mut reply.body).await.unwrap();
@@ -268,7 +269,8 @@ async fn caches_have_to_ask_each_time() {
     for (method, path, headers, status) in [
         ("GET", "catalog/1/catalog.base.C", &*known, 304),
         ("GET", "versions/0", "", 200),
-        ("GET", "search/1/x", "", 503),
+        ("GET", "search/1/x", "", 400),
+        ("GET", "search/1/False_2_None_None_nothing", "", 204),
         ("POST", "versions/0", "", 405),
     ] {
         let path = format!("/repo/{REPO}/{path}");
@@ -453,7 +455,7 @@ async fn not_available() {
         "other/publisher/0",
         "other/catalog/1/catalog.attrs",
         "other/catalog/1/catalog.base.C",
-        "other/search/1/x",
+        "other/search/1/False_2_None_None_x",
         "other/status/0",
         &format!("other/{MANIFEST_PATH}"),
         &format!("other/{FILE_PATH}"),
@@ -474,13 +476,16 @@ async fn not_available() {
     for path in [
         "file/1/6e779d3fbc2fb8c609481e129b46bbbf131a5bb9",
         "manifest/0/compress%2Fgzip@1.15%2C5.11-151060.0%3A20261022T123735Z",
-        "search/1/x",
     ] {
         let reply = server.get(path).await;
         assert_eq!((reply.status, reply.body.len()), (503, 0), "{path}");
     }
     // Without a catalog, nothing is known about these.
-    for path in ["manifest/0/x@1", "catalog/1/catalog.attrs"] {
+    for path in [
+        "manifest/0/x@1",
+        "catalog/1/catalog.attrs",
+        "search/1/False_2_None_None_x",
+    ] {
         assert_eq!(server.status(&format!("/repo/omnios/{path}")).await, 503);
     }
     for path in [

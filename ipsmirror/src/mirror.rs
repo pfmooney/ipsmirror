@@ -17,7 +17,6 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, bail, ensure};
-use axum::http::{HeaderValue, StatusCode};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use ips_catalog::Package;
 use ipsmirror_fetch::{
@@ -42,8 +41,6 @@ pub const ATTRS: &str = "catalog.attrs";
 /// with 837 package versions add up to 0.95 MB, so this is for almost a million.
 const MAX_CATALOG: u64 = if cfg!(test) { MIB } else { 1024 * MIB };
 const MAX_MANIFEST: u64 = 64 * MIB;
-/// Search results are kept in memory.
-const MAX_SEARCH: u64 = 16 * MIB;
 const MIB: u64 = 1024 * 1024;
 
 /// All repositories with their sources, which can only be changed through this
@@ -305,13 +302,6 @@ enum Outcome {
     NeedsAdmin(String),
 }
 
-/// A response that is not stored.
-pub struct Fetched {
-    pub status: StatusCode,
-    pub content_type: Option<HeaderValue>,
-    pub content: Vec<u8>,
-}
-
 /// Fetching items for clients
 impl LiveRepo {
     /// Starts fetching something that is not stored, or joins those who already
@@ -355,29 +345,6 @@ impl LiveRepo {
                 }
                 Progress::Failed
             }
-        }
-    }
-
-    /// Runs a query at the main source.
-    pub async fn search(&self, query: String) -> Result<Fetched, FetchError> {
-        let size = Size::AtMost(MAX_SEARCH);
-        let mut fetch = self.request(Request::Search(query), Priority::Client, size)?;
-        let mut response = fetch.next_response().await?;
-        loop {
-            let error = match read(&mut response).await {
-                Ok(content) => {
-                    return Ok(Fetched {
-                        status: response.status(),
-                        content_type: response.content_type().cloned(),
-                        content,
-                    });
-                }
-                Err(error) => error,
-            };
-            response = match fetch.next_response().await {
-                Err(FetchError::NoSource(_)) => return Err(error),
-                result => result?,
-            };
         }
     }
 
@@ -712,14 +679,6 @@ impl LiveRepo {
             };
         }
     }
-}
-
-async fn read(response: &mut Response) -> Result<Vec<u8>, FetchError> {
-    let mut content = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        content.extend_from_slice(&chunk);
-    }
-    Ok(content)
 }
 
 /// Runs a function on a thread for blocking calls. It is not cancelled.

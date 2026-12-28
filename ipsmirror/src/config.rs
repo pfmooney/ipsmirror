@@ -31,8 +31,8 @@ pub struct Config {
     pub max_requests: NonZeroU16,
     #[serde(default = "max_requests_per_source")]
     pub max_requests_per_source: NonZeroU16,
-    /// The number of parallel searches by clients, whose results are in memory
-    /// until they are sent. Further ones are refused.
+    /// The number of parallel searches by clients. Each keeps a processor busy,
+    /// or waits for its client. Further ones are refused.
     #[serde(default = "max_searches")]
     pub max_searches: NonZeroU16,
     /// Seconds until a catalog is checked for changes again.
@@ -98,7 +98,7 @@ fn max_requests_per_source() -> NonZeroU16 {
 }
 
 fn max_searches() -> NonZeroU16 {
-    const { NonZeroU16::new(16).unwrap() }
+    const { NonZeroU16::new(8).unwrap() }
 }
 
 fn refresh_cooldown() -> u32 {

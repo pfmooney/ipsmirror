@@ -14,6 +14,8 @@
 //!   the value is still shown as the match, and not the phrase.
 //! - Phrases of several words also work if case matters.
 //! - Queries that make the depot fail are either answered or refused.
+//! - Actions of more than 1 MiB are skipped, as parsing them takes many times
+//!   their size in memory.
 
 mod expr;
 mod glob;
@@ -32,6 +34,9 @@ use crate::expr::{Expr, Target, Term, Tree, fold, hides_tokens};
 
 /// The first line of a response with results.
 pub const HEADER: &str = "Return from search v1\n";
+
+/// In bytes, without the end of the line.
+const MAX_ACTION: usize = 1024 * 1024;
 
 /// What Python's `quote` escapes.
 const ESCAPED: &AsciiSet = &NON_ALPHANUMERIC
@@ -166,6 +171,7 @@ impl Query {
             .then(|| lines.map(str::trim))
             .into_iter()
             .flatten()
+            .filter(|line| line.len() <= MAX_ACTION)
             .filter_map(move |line| {
                 let text = fold(line, self.case_sensitive);
                 if !tree.may_match_line(&text) && !hides_tokens(line) {
@@ -176,7 +182,8 @@ impl Query {
                 let hits = tree.hits(&target, None);
                 let found = target.tokens.iter().zip(hits).filter(|(_, hit)| *hit);
 
-                // All words of a value refer to the same string.
+                // All words of a value refer to the same string. Comparing the text
+                // for each of them would take quadratic time for a long one.
                 let mut values: Vec<(&str, usize)> = Vec::new();
                 for (token, _) in found {
                     match values.last_mut() {

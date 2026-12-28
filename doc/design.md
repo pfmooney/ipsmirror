@@ -25,8 +25,8 @@ metadata operations reach it instead of the upstream repository.
   file does not tell how it was compressed. This includes errors: a file that is
   not found becomes available once its manifest is stored.
 - Served endpoints: `versions/0`, `publisher/0` and `/1`, `catalog/1`,
-  `manifest/0` and `/1`, `file/0` and `/1`, `status/0`. `search/1` is passed
-  through to the main source. Publishing is not supported.
+  `manifest/0` and `/1`, `file/0` and `/1`, `search/1`, `status/0`. Publishing is
+  not supported.
 - Publisher responses omit upstream origins and mirrors, so clients keep using
   this server.
 - Clients connect over plain HTTP; TLS can be added by a reverse proxy.
@@ -67,6 +67,25 @@ metadata operations reach it instead of the upstream repository.
   disk and parsed into SQLite. One that arrives after the catalog has changed, and
   lists another digest, is dropped.
 
+## Search
+
+- Searches only use the local state. They go through the text of the stored
+  manifests of all packages in the current catalog. There is no index: this takes a
+  fraction of a second for all of OmniOS core. Only without any catalog, a search
+  has it fetched first, like other requests that need it.
+- Each search has one thread, which reads one manifest after the other. The results
+  are sent as they are found, ordered by package.
+- Manifests that are not stored, or cannot be read, are left out, and not fetched
+  for this. The log has their number.
+- The number of simultaneous searches is limited for the server as a whole, and any
+  more get a 503 at once. A search has to end within 60 seconds, with the time
+  that the client takes to receive the results. Otherwise it fails with a 503, or
+  the response is aborted if a part of it was sent already.
+- Differences from the depot of pkg5: its results are in the order of its index. It
+  lists an action twice if both sides of an OR find it, here it is listed once. It
+  also accepts several queries at once by POST, which is not supported. Lines of a
+  manifest above 1 MiB are not searched.
+
 ## File store
 
 - One content store is shared by all repos, two levels deep: the file with hash
@@ -89,10 +108,7 @@ metadata operations reach it instead of the upstream repository.
 - Package files, manifests and catalog files are all stored in the same way: write
   to temp under a size limit, fsync, verify, rename. A temporary file is deleted
   if anything goes wrong or the download is cancelled, and leftovers of a crash at
-  startup. Only search results, which are not stored, are collected in memory.
-  The number of simultaneous searches is limited for the server as a whole, and
-  any more get a 503 at once. A client counts until it has taken its whole result,
-  so one that stalls can hold a place for long. That is left for later.
+  startup.
 - Files are named by the hash of their *uncompressed* content, but clients
   verify the hash of the *compressed* bytes. Two repos could thus need different
   bytes under one name. This is detected, and a separate variant is kept, as
@@ -251,6 +267,7 @@ goes on without them.
 ## Crates
 
 - `ips-types`, `ips-manifest`, `ips-catalog`: IPS formats; parsing only, no I/O
+- `ips-search`: search queries, and finding their results in a manifest; no I/O
 - `ipsmirror-store`: disk and SQLite state
 - `ipsmirror-fetch`: upstream fetch engine
 - `ipsmirror`: the server and admin commands

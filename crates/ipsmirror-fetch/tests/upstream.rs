@@ -7,6 +7,7 @@
 mod fake;
 
 use std::error::Error as _;
+use std::fmt::Display;
 use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -69,9 +70,9 @@ async fn get(mut fetch: Fetch) -> Result<Vec<u8>, Error> {
     }
 }
 
-/// Makes a request in the background of the test.
-fn spawn_get(upstream: &Upstream, priority: Priority, query: impl ToString) {
-    let request = Request::Search(query.to_string());
+/// Requests the manifest of a package in the background of the test.
+fn spawn_get(upstream: &Upstream, priority: Priority, name: impl Display) {
+    let request = Request::Manifest(format!("{name}@1").parse().unwrap());
     tokio::spawn(get(upstream.fetch(request, priority, MAX_SIZE)));
 }
 
@@ -107,7 +108,6 @@ async fn requests_standard_paths() {
             Request::Manifest("pkg://pub/a/b@1.0,5.11-1".parse().unwrap()),
             "manifest/0/a%2fb@1.0%2c5.11-1",
         ),
-        (Request::Search("1/a%2Fb?c".into()), "search/1/a%2fb?c"),
         (file(), &format!("file/1/{}", "a".repeat(40))),
     ] {
         get(fetch(&upstream, request)).await.unwrap();
@@ -115,10 +115,6 @@ async fn requests_standard_paths() {
         assert!(head.starts_with(&format!("get /repo/{path} http/1.1\r\n")));
         assert!(!head.contains("accept-encoding"));
     }
-
-    let escape = fetch(&upstream, Request::Search("1/%2e%2e/../../x".into()));
-    assert!(matches!(get(escape).await, Err(Error::RequestPath(_))));
-    assert_eq!(server.requests().len(), 5);
 }
 
 #[tokio::test]
@@ -234,8 +230,8 @@ async fn file_missing_on_mirror() {
 async fn main_source_failures() {
     let server = FakeServer::start(|path| match path {
         "/repo/catalog/1/catalog.attrs" => Reply::status(404),
-        "/repo/search/1/x" => Reply::status(500),
-        "/repo/search/1/y" => Reply::status(429),
+        "/repo/manifest/0/x@1%2C5.11" => Reply::status(500),
+        "/repo/manifest/0/y@1%2C5.11" => Reply::status(429),
         _ => Reply::ok("complete").truncated(),
     })
     .await;
@@ -245,11 +241,12 @@ async fn main_source_failures() {
     assert!(matches!(missing, Err(Error::Status { status, .. }) if status == 404));
     assert_eq!(server.requests().len(), 1);
 
-    let failing = get(fetch(&upstream, Request::Search("1/x".into()))).await;
+    let manifest = |fmri: &str| Request::Manifest(fmri.parse().unwrap());
+    let failing = get(fetch(&upstream, manifest("x@1"))).await;
     assert!(matches!(failing, Err(Error::Status { status, .. }) if status == 500));
     assert_eq!(server.requests().len(), 3);
 
-    let busy = get(fetch(&upstream, Request::Search("1/y".into()))).await;
+    let busy = get(fetch(&upstream, manifest("y@1"))).await;
     assert!(!busy.unwrap_err().is_refusal());
     assert_eq!(server.requests().len(), 5);
 
@@ -439,12 +436,6 @@ async fn source_that_only_answers_probes() {
     settles_at(1, || down(&upstream)).await;
     skip(5).await;
     settles_at(0, || down(&upstream)).await;
-
-    // Searches may take long without anything being wrong.
-    let upstream = unlimited(&server, &[]);
-    let search = Request::Search("1/x".into());
-    assert!(get(fetch(&upstream, search)).await.is_err());
-    assert!(!upstream.is_main_down());
 }
 
 /// Probes get an answer, so clients would find out again and again otherwise.
@@ -548,43 +539,6 @@ async fn slow_transfers_count_while_in_progress() {
     assert_eq!(read(&mut response).await.unwrap(), b"ckling");
 }
 
-/// Neither slow nor failing searches say anything about files.
-#[tokio::test]
-async fn searches_do_not_affect_the_choice_for_files() {
-    let main = FakeServer::start(|path| match path {
-        "/repo/search/1/slow" => Reply::ok("result").slow(8, 0),
-        "/repo/search/1/timeout" => Reply::ok("result").slow(11, 0),
-        "/repo/search/1/broken" => Reply::ok("result").truncated(),
-        "/repo/search/1/error" => Reply::status(500),
-        _ => Reply::ok("main"),
-    })
-    .await;
-    let mirror = FakeServer::start(|_| Reply::ok("mirror").slow(1, 0)).await;
-    let upstream = unlimited(&main, &[&mirror]);
-    for body in ["mirror", "main"] {
-        let result = get(fetch(&upstream, file())).await;
-        assert_eq!(result.unwrap(), body.as_bytes());
-    }
-    for query in ["slow", "timeout", "broken", "error"] {
-        let search = Request::Search(format!("1/{query}"));
-        assert_eq!(get(fetch(&upstream, search)).await.is_ok(), query == "slow");
-        assert_eq!(get(fetch(&upstream, file())).await.unwrap(), b"main");
-    }
-}
-
-#[tokio::test]
-async fn search_does_not_count_as_measurement() {
-    let main = FakeServer::start(|_| Reply::ok("main")).await;
-    let mirror = FakeServer::start(|_| Reply::ok("mirror").slow(1, 0)).await;
-    let upstream = unlimited(&main, &[&mirror]);
-    let search = Request::Search("1/x".into());
-    get(fetch(&upstream, search)).await.unwrap();
-    for body in ["mirror", "main", "main"] {
-        let result = get(fetch(&upstream, file())).await;
-        assert_eq!(result.unwrap(), body.as_bytes());
-    }
-}
-
 #[tokio::test]
 async fn exact_sizes() {
     let server = FakeServer::start(|path| match path.contains("bbbb") {
@@ -681,7 +635,7 @@ async fn clients_overtake_background_requests() {
     settles_at(8, || server.requests().len()).await;
     // Only the one that was already next in line goes first.
     let requests = server.requests();
-    let is_client = |head: &&String| head.starts_with("get /repo/search/client/");
+    let is_client = |head: &&String| head.starts_with("get /repo/manifest/0/client%2f");
     assert_eq!(requests[4..].iter().filter(is_client).count(), 3);
 }
 
@@ -704,7 +658,7 @@ async fn background_requests_leave_slots_to_clients() {
     sleep(Duration::from_millis(20)).await;
     other.reply(1);
     settles_at(6, || server.requests().len()).await;
-    assert!(server.requests()[1].starts_with("get /repo/search/client "));
+    assert!(server.requests()[1].starts_with("get /repo/manifest/0/client@1%2c5.11 "));
 }
 
 #[tokio::test]
@@ -785,16 +739,11 @@ async fn mirror_returning_persistent_4xx_backs_off() {
 }
 
 #[tokio::test]
-async fn non_200_success_rejected_for_files_and_allowed_for_search() {
+async fn other_success_statuses_are_errors() {
     let server = FakeServer::start(|_| Reply::status(204)).await;
     let upstream = unlimited(&server, &[]);
     let err = fetch(&upstream, file()).next_response().await.unwrap_err();
     assert!(matches!(err, Error::Status { status, .. } if status == 204));
-    let search = fetch(&upstream, Request::Search("1/x".into()))
-        .next_response()
-        .await
-        .unwrap();
-    assert_eq!(search.status(), 204);
 }
 
 #[tokio::test]

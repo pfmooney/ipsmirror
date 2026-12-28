@@ -26,8 +26,10 @@ earlier version: package files and offline use were not repeated since.
 
 ## Known limits
 
-- Clients that stall while receiving search results can use up `max_searches`,
-  which blocks searches for everyone.
+- During the first sync, a search only covers the manifests fetched so far, and the
+  client cannot tell.
+- HTTP/1.0 clients, which includes some reverse proxies, cannot tell that search
+  results are incomplete after a failure.
 - Searches by POST (several queries at once) are not supported.
 - Packages with version numbers above 64 bits are skipped.
 - A crash while pruning or replacing a manifest can leave files that the database
@@ -43,7 +45,6 @@ earlier version: package files and offline use were not repeated since.
   Reports by default; a repair mode adopts valid orphans, removes bad ones, and
   clears stale rows.
 - Removing the manifests of packages that are no longer in a repo's catalog
-- Local search
 - Fetching chosen packages completely in advance, for use while offline
 - Read-ahead of a package's files when one of them is requested
 - Automatic pruning policies

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
-use reqwest::header::{CONTENT_TYPE, HeaderValue, IF_MODIFIED_SINCE, LAST_MODIFIED};
+use reqwest::header::{IF_MODIFIED_SINCE, LAST_MODIFIED};
 use reqwest::{StatusCode, Url};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, sleep, timeout};
@@ -189,7 +189,7 @@ impl Fetch {
     /// [`Response::last_modified`].
     pub async fn next_if_modified(&mut self, since: SystemTime) -> Result<Option<Response>, Error> {
         let response = self.attempt(Some(since)).await?;
-        if response.status() == StatusCode::NOT_MODIFIED {
+        if response.http.status() == StatusCode::NOT_MODIFIED {
             response.finish(Ok(()));
             return Ok(None);
         }
@@ -244,7 +244,7 @@ impl Fetch {
             return Some((source, None, true));
         };
         let source = self.untried.remove(index);
-        let trial = (!self.is_search() && matches!(rank, Rank::Due | Rank::Recovering))
+        let trial = matches!(rank, Rank::Due | Rank::Recovering)
             .then(|| source.start_trial())
             .flatten();
         Some((source, trial, false))
@@ -282,11 +282,6 @@ impl Fetch {
         }
     }
 
-    /// Searches can take long, and tell nothing about how files are served.
-    fn is_search(&self) -> bool {
-        matches!(self.request, Request::Search(_))
-    }
-
     async fn request(
         &self,
         source: &Arc<Source>,
@@ -303,17 +298,15 @@ impl Fetch {
             sleep(RETRY_DELAY).await;
         }
 
-        let measured = (!self.is_search()).then(|| source.clone());
-
         let permit = source.acquire(&self.client.slots, self.priority).await;
         let started = Instant::now();
         let http = match receive(url.as_str(), request.send()).await {
             Ok(response) => response,
             Err(error) => {
                 let is_connect = matches!(&error, Error::Http { error, .. } if error.is_connect());
-                if is_connect || error.is_timeout() && !self.is_search() {
+                if is_connect || error.is_timeout() {
                     source.unreachable(started, &error);
-                } else if let Some(source) = measured {
+                } else {
                     source.failed(started, &error);
                 }
                 return Err(error);
@@ -321,12 +314,10 @@ impl Fetch {
         };
         source.answered();
         if let Err(error) = self.check(&http, since.is_some()) {
-            if let Some(source) = measured {
-                if !error.is_refusal() {
-                    source.failed(started, &error);
-                } else if !source.is_main() {
-                    source.mirror_refused(started, &error);
-                }
+            if !error.is_refusal() {
+                source.failed(started, &error);
+            } else if !source.is_main() {
+                source.mirror_refused(started, &error);
             }
             return Err(error);
         }
@@ -336,7 +327,7 @@ impl Fetch {
             url: url.to_string(),
             content_length: http.content_length(),
             http,
-            measured,
+            source: source.clone(),
             _trial: trial,
             permit: Some(permit),
             size: self.size,
@@ -358,8 +349,7 @@ impl Fetch {
         if conditional && status == StatusCode::NOT_MODIFIED {
             return Ok(());
         }
-        let ok = status == StatusCode::OK || (self.is_search() && status == StatusCode::NO_CONTENT);
-        if !ok {
+        if status != StatusCode::OK {
             return Err(Error::Status { url: url(), status });
         }
         match response.content_length() {
@@ -379,8 +369,7 @@ impl Fetch {
 pub struct Response {
     url: String,
     http: reqwest::Response,
-    /// The source, if the response counts in its statistics.
-    measured: Option<Arc<Source>>,
+    source: Arc<Source>,
     _trial: Option<Trial>,
     /// `None` after the end of the body or an error.
     permit: Option<Permit>,
@@ -411,18 +400,9 @@ impl fmt::Debug for Response {
 }
 
 impl Response {
-    /// Tells whether a search had results (200) or not (204).
-    pub fn status(&self) -> StatusCode {
-        self.http.status()
-    }
-
     /// The size of the body, if known in advance.
     pub fn content_length(&self) -> Option<u64> {
         self.content_length
-    }
-
-    pub fn content_type(&self) -> Option<&HeaderValue> {
-        self.http.headers().get(CONTENT_TYPE)
     }
 
     pub fn last_modified(&self) -> Option<SystemTime> {
@@ -449,9 +429,8 @@ impl Response {
                 self.transfer = self.transfer.saturating_add(waiting.elapsed());
                 self.last_chunk_end = Instant::now();
                 if self.received <= self.size.limit() {
-                    if let Some(source) = &self.measured {
-                        source.progressed(self.latency, self.received, self.transfer);
-                    }
+                    self.source
+                        .progressed(self.latency, self.received, self.transfer);
                     return Ok(Some(chunk));
                 }
                 self.wrong_size()
@@ -466,10 +445,10 @@ impl Response {
         };
         self.errored = true;
         self.permit = None;
-        match self.measured.take() {
-            Some(source) if error.is_timeout() => source.stalled(self.started, &error),
-            Some(source) => source.failed(self.started, &error),
-            None => {}
+        if error.is_timeout() {
+            self.source.stalled(self.started, &error);
+        } else {
+            self.source.failed(self.started, &error);
         }
         Err(error)
     }
@@ -484,18 +463,17 @@ impl Response {
     /// Records whether the source sent complete and correct data. Without this,
     /// as when a request is cancelled, the response tells nothing about it.
     pub fn finish(self, result: Result<(), &(dyn std::error::Error + 'static)>) {
-        let Some(source) = self.measured else {
-            return;
-        };
         match result {
+            // Was recorded already.
+            _ if self.errored => {}
             Ok(()) if self.complete => {
                 // Skip throughput update if caller pauses between chunks
                 // dominated waiting for the network.
                 let transfer = (self.caller_time <= self.transfer).then_some(self.transfer);
-                source.succeeded(self.latency, self.received, transfer);
+                self.source.succeeded(self.latency, self.received, transfer);
             }
             Ok(()) => {}
-            Err(error) => source.failed(self.started, error),
+            Err(error) => self.source.failed(self.started, error),
         }
     }
 }
