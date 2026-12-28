@@ -1,21 +1,23 @@
 # Status
 
-As of 2026-12-27. Decisions and reasons are in [design.md](design.md).
+As of 2026-12-28. Decisions and reasons are in [design.md](design.md).
 
 ## Done
 
 Everything planned for the first release is implemented: parsing, store, fetch
-engine, server, and admin commands. All tests pass on Linux.
+engine, server, and admin commands. All tests pass on Linux and illumos.
+
+A full `pkg update` of an illumos machine worked, with the server on Linux and all
+packages coming through it.
 
 A run against the OmniOS r151060 core repo worked, but part of it was with an
 earlier version: package files and offline use were not repeated since.
 
 ## Before the first release
 
-- Build and run the tests on illumos. So far, only the Rust code was
-  compile-checked for it, without SQLite and the TLS library, which are in C.
-- Install, update and search with a real `pkg` client, also with signed packages,
-  a second publisher, a damaged file, and the upstream cut off
+- Install and search with a real `pkg` client, also with signed packages, a second
+  publisher, a damaged file, and the upstream cut off
+- Serve a real `pkg` client from illumos: only the tests were run there
 - Check on illumos that other users cannot reach the admin socket
 - SMF service, which has to restart the server after a crash
 - Measure on a real disk, and only optimize if it matters:

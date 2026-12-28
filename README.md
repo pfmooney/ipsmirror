@@ -5,8 +5,8 @@ metadata and downloads package files when they are first requested, so that `pkg
 does not need many slow round trips to a distant server. What it has stored stays
 available while the upstream is down.
 
-It has not been tested on illumos or with a real `pkg` client yet: see
-[doc/status.md](doc/status.md).
+The tests pass on Linux and illumos, and a full `pkg update` through a server on
+Linux worked. What is still untested is in [doc/status.md](doc/status.md).
 
 ## Quick start
 
