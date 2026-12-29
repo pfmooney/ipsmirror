@@ -282,7 +282,7 @@ mod tests {
         let actions: Vec<(&str, Action)> = manifests
             .into_iter()
             .flat_map(str::lines)
-            .filter_map(|line| Some((line, line.parse().ok()?)))
+            .filter_map(|line| Some((line, Action::parse(line).ok()?)))
             .collect();
 
         let mut patterns = Vec::new();

@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use std::str::FromStr;
+use std::borrow::Cow;
 
 const WHITESPACE: [char; 3] = [' ', '\t', '\n'];
 const QUOTES: [char; 2] = ['"', '\''];
@@ -31,17 +31,20 @@ pub enum ActionError {
 ///
 /// Neither the type nor its attributes are checked, so that manifests using
 /// action types added in the future can be read.
+///
+/// This borrows from the text, except for values that differ from how they are
+/// written there.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Action {
-    kind: String,
-    hash: Option<String>,
-    attrs: Vec<(String, String)>,
+pub struct Action<'a> {
+    kind: &'a str,
+    hash: Option<Cow<'a, str>>,
+    attrs: Vec<(&'a str, Cow<'a, str>)>,
 }
 
-impl Action {
+impl<'a> Action<'a> {
     /// The action type, such as `file` or `depend`.
     pub fn kind(&self) -> &str {
-        &self.kind
+        self.kind
     }
 
     /// The hash naming the content, unvalidated. It is usually positional, but
@@ -53,7 +56,7 @@ impl Action {
     /// All attributes in their original order, with a repeated attribute
     /// listed once for each value.
     pub fn attrs(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.attrs.iter().map(|(k, v)| (k.as_str(), v.as_str()))
+        self.attrs.iter().map(|(k, v)| (*k, v.as_ref()))
     }
 
     /// All values of an attribute.
@@ -80,13 +83,9 @@ impl Action {
             .all(|(key, _)| key == name)
             .then(|| (name, self.values(name)))
     }
-}
 
-/// Parses a single action, without support for line continuations.
-impl FromStr for Action {
-    type Err = ActionError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
+    /// Parses a single action, without support for line continuations.
+    pub fn parse(s: &'a str) -> Result<Self, ActionError> {
         let (kind, mut rest) = s
             .find(WHITESPACE)
             .map(|end| s.split_at(end))
@@ -94,8 +93,8 @@ impl FromStr for Action {
         if kind.is_empty() || kind.contains(|c| c == '=' || QUOTES.contains(&c)) {
             return Err(ActionError::InvalidKind(kind.to_owned()));
         }
-        let mut hash: Option<String> = None;
-        let mut attrs: Vec<(String, String)> = Vec::new();
+        let mut hash: Option<Cow<str>> = None;
+        let mut attrs: Vec<(&str, Cow<str>)> = Vec::new();
         let mut after_quoted = false;
 
         loop {
@@ -109,7 +108,9 @@ impl FromStr for Action {
                 && rest.starts_with(QUOTES)
                 && let Some((_, value)) = attrs.last_mut()
             {
-                rest = parse_quoted(rest, value)?;
+                let (more, tail) = parse_quoted(rest)?;
+                *value += more;
+                rest = tail;
                 continue;
             }
 
@@ -124,7 +125,7 @@ impl FromStr for Action {
                 if hash.is_some() || !attrs.is_empty() {
                     return Err(ActionError::WhitespaceInKey);
                 }
-                hash = Some(key.to_owned());
+                hash = Some(key.into());
                 rest = tail;
                 continue;
             };
@@ -135,16 +136,15 @@ impl FromStr for Action {
                 return Err(ActionError::MissingValue);
             }
 
-            let mut value = String::new();
             after_quoted = tail.starts_with(QUOTES);
-            if after_quoted {
-                rest = parse_quoted(tail, &mut value)?;
+            let (value, tail) = if after_quoted {
+                parse_quoted(tail)?
             } else {
                 let end = tail.find(WHITESPACE).unwrap_or(tail.len());
-                value.push_str(&tail[..end]);
-                rest = &tail[end..];
-            }
-            attrs.push((key.to_owned(), value));
+                (tail[..end].into(), &tail[end..])
+            };
+            attrs.push((key, value));
+            rest = tail;
         }
 
         if attrs.is_empty() {
@@ -156,25 +156,22 @@ impl FromStr for Action {
         }
 
         // The hash can also be written as an attribute.
-        for (_, value) in attrs.extract_if(.., |(key, _)| key == "hash") {
+        for (_, value) in attrs.extract_if(.., |(key, _)| *key == "hash") {
             if hash.as_ref().is_some_and(|hash| *hash != value) {
                 return Err(ActionError::ConflictingHash);
             }
             hash = Some(value);
         }
 
-        Ok(Self {
-            kind: kind.to_owned(),
-            hash,
-            attrs,
-        })
+        Ok(Self { kind, hash, attrs })
     }
 }
 
-/// Appends the quoted string at the start of `s` to `value`, and returns what
-/// follows it. Only the quote in use and the backslash itself can be escaped;
-/// other backslashes are literal.
-fn parse_quoted<'a>(s: &'a str, value: &mut String) -> Result<&'a str, ActionError> {
+/// Returns the content of the quoted string at the start of `s`, and what follows
+/// it. Only the quote in use and the backslash itself can be escaped; other
+/// backslashes are literal.
+fn parse_quoted(s: &str) -> Result<(Cow<'_, str>, &str), ActionError> {
+    let mut value = Cow::default();
     let mut chars = s.chars();
     let quote = chars.next().ok_or(ActionError::UnfinishedQuote)?;
     let mut rest = chars.as_str();
@@ -182,16 +179,16 @@ fn parse_quoted<'a>(s: &'a str, value: &mut String) -> Result<&'a str, ActionErr
         let end = rest
             .find(['\\', quote])
             .ok_or(ActionError::UnfinishedQuote)?;
-        value.push_str(&rest[..end]);
+        value += &rest[..end];
         let mut chars = rest[end..].chars();
         if chars.next() == Some(quote) {
-            return Ok(chars.as_str());
+            return Ok((value, chars.as_str()));
         }
         let escaped = chars.next().ok_or(ActionError::UnfinishedQuote)?;
         if escaped != '\\' && escaped != quote {
-            value.push('\\');
+            value.to_mut().push('\\');
         }
-        value.push(escaped);
+        value.to_mut().push(escaped);
         rest = chars.as_str();
     }
 }
@@ -200,12 +197,12 @@ fn parse_quoted<'a>(s: &'a str, value: &mut String) -> Result<&'a str, ActionErr
 mod tests {
     use super::*;
 
-    fn action(s: &str) -> Action {
-        s.parse().unwrap()
+    fn action(s: &str) -> Action<'_> {
+        Action::parse(s).unwrap()
     }
 
     fn error(s: &str) -> ActionError {
-        s.parse::<Action>().unwrap_err()
+        Action::parse(s).unwrap_err()
     }
 
     #[test]
@@ -263,6 +260,25 @@ mod tests {
             error("file abc path=x hash=abd"),
             ActionError::ConflictingHash
         );
+    }
+
+    #[test]
+    fn package_attributes() {
+        for (input, expected) in [
+            (
+                "set name=variant.arch value=i386 value=sparc",
+                Some(("variant.arch", &["i386", "sparc"][..])),
+            ),
+            ("set short=form", Some(("short", &["form"]))),
+            ("set name=novalue other=x", None),
+            ("dir name=a value=b path=usr", None),
+        ] {
+            let action = action(input);
+            let attribute = action.as_attribute();
+            let attribute = attribute.map(|(name, values)| (name, values.collect::<Vec<_>>()));
+            let expected = expected.map(|(name, values)| (name, values.to_vec()));
+            assert_eq!(attribute, expected, "{input}");
+        }
     }
 
     #[test]

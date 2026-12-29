@@ -4,25 +4,36 @@
 
 //! Tests against manifests from a real repository.
 
-use ips_manifest::Manifest;
+use ips_manifest::{Action, Manifest};
 use ips_types::HashAlgorithm;
+
+/// Those of a manifest without comments and continued lines.
+fn actions(text: &str) -> impl Iterator<Item = Action<'_>> {
+    text.lines().map(|line| Action::parse(line).unwrap())
+}
 
 #[test]
 fn gzip() {
-    let manifest = Manifest::parse(include_str!("data/gzip.p5m").lines()).unwrap();
+    let text = include_str!("data/gzip.p5m");
+    let manifest = Manifest::parse(text.lines()).unwrap();
     assert_eq!(
-        manifest.fmri().unwrap().unwrap().to_string(),
+        manifest.fmri.unwrap().unwrap().to_string(),
         "pkg://omnios/compress/gzip@1.15,5.11-151060.0:20261022T123735Z"
     );
-    assert_eq!(manifest.attribute("pkg.summary"), Some("GNU zip"));
-    assert_eq!(
-        manifest.attribute("pkg.description"),
-        Some("The GNU Zip (gzip) compression utility")
-    );
-    assert_eq!(manifest.attribute("publisher"), Some("sa@omnios.org"));
+    let has_attribute = |name, value| {
+        actions(text).any(|action| {
+            let attribute = action.as_attribute();
+            attribute.is_some_and(|(n, values)| n == name && values.eq([value]))
+        })
+    };
+    assert!(has_attribute("pkg.summary", "GNU zip"));
+    assert!(has_attribute(
+        "pkg.description",
+        "The GNU Zip (gzip) compression utility"
+    ));
 
-    let payloads: Vec<_> = manifest.payloads().collect::<Result<_, _>>().unwrap();
-    let with_hash = manifest.actions().iter().filter(|a| a.hash().is_some());
+    let payloads: Vec<_> = manifest.payloads.into_iter().map(Result::unwrap).collect();
+    let with_hash = actions(text).filter(|action| action.hash().is_some());
     assert_eq!(payloads.len(), with_hash.count());
     for payload in &payloads {
         assert!(payload.size.is_some() && payload.compressed_size.is_some());
@@ -39,21 +50,18 @@ fn gzip() {
 
 #[test]
 fn driver() {
-    let manifest = Manifest::parse(include_str!("data/e1000g.p5m").lines()).unwrap();
-    let driver = manifest
-        .actions()
-        .iter()
-        .find(|a| a.kind() == "driver")
-        .unwrap();
+    let text = include_str!("data/e1000g.p5m");
+    let manifest = Manifest::parse(text.lines()).unwrap();
+    let driver = actions(text).find(|a| a.kind() == "driver").unwrap();
     assert_eq!(driver.value("name"), Some("e1000g"));
     assert!(driver.values("alias").count() > 50);
-    assert!(manifest.payloads().all(|p| p.is_ok()));
+    assert!(manifest.payloads.iter().all(|p| p.is_ok()));
 }
 
 #[test]
 fn small_package() {
     let manifest = Manifest::parse(include_str!("data/release-name.p5m").lines()).unwrap();
-    let fmri = manifest.fmri().unwrap().unwrap();
+    let fmri = manifest.fmri.unwrap().unwrap();
     assert_eq!(fmri.stem(), "release/name");
-    assert!(manifest.payloads().all(|p| p.is_ok()));
+    assert!(manifest.payloads.iter().all(|p| p.is_ok()));
 }

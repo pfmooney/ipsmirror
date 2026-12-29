@@ -20,116 +20,104 @@ pub struct ParseError {
     pub source: ActionError,
 }
 
-/// A parsed manifest: the list of actions that make up a package.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// What a mirror has to know from a manifest.
+#[derive(Debug)]
 pub struct Manifest {
-    actions: Vec<Action>,
+    /// The package this manifest belongs to, if it says so.
+    pub fmri: Option<Result<Fmri, FmriError>>,
+    /// Every file that has to be fetched to install the package: the contents
+    /// of files and licenses, signing certificates, and their chains.
+    ///
+    /// Contents used by several actions are listed once for each use.
+    pub payloads: Vec<Result<Payload, PayloadError>>,
 }
 
 impl Manifest {
     /// Parses the lines of a manifest, given without their line endings, as
-    /// from [`str::lines`] or [`BufRead::lines`](std::io::BufRead::lines).
-    pub fn parse<L: AsRef<str>>(lines: impl IntoIterator<Item = L>) -> Result<Self, ParseError> {
-        Self::try_parse(lines.into_iter().map(Ok))
-    }
-
-    /// Like [`parse`](Self::parse), for lines that can fail to be read. Stops
-    /// at the first error of either kind.
-    pub fn try_parse<L: AsRef<str>, E: From<ParseError>>(
-        lines: impl IntoIterator<Item = Result<L, E>>,
-    ) -> Result<Self, E> {
-        let mut actions = Vec::new();
+    /// from [`str::lines`]. All actions have to be valid.
+    pub fn parse<'a>(lines: impl IntoIterator<Item = &'a str>) -> Result<Self, ParseError> {
+        let mut builder = Builder::default();
         let mut continued = String::new();
 
         for (index, text) in lines.into_iter().enumerate() {
-            let text = text?;
-            let text = text.as_ref().trim_start();
+            let text = text.trim_start();
             if let Some(text) = text.strip_suffix('\\') {
                 continued.push_str(text);
                 continue;
             }
 
-            let action = if continued.is_empty() {
-                parse_line(text)
+            let added = if continued.is_empty() {
+                builder.add(text)
             } else {
                 continued.push_str(text);
-                let action = parse_line(&continued);
+                let added = builder.add(&continued);
                 continued.clear();
-                action
+                added
             };
             let line = index + 1;
-            actions.extend(action.map_err(|source| ParseError { line, source })?);
+            added.map_err(|source| ParseError { line, source })?;
         }
 
         // Clients ignore a last line that is continued, so it is not an error.
-        Ok(Self { actions })
-    }
-
-    pub fn actions(&self) -> &[Action] {
-        &self.actions
-    }
-
-    /// The first value of a package attribute. If several actions set the
-    /// attribute, the last of them counts.
-    pub fn attribute(&self, name: &str) -> Option<&str> {
-        self.actions
-            .iter()
-            .rev()
-            .filter_map(Action::as_attribute)
-            .find(|(n, _)| *n == name)
-            .and_then(|(_, mut values)| values.next())
-    }
-
-    /// The package this manifest belongs to, if it says so.
-    pub fn fmri(&self) -> Option<Result<Fmri, FmriError>> {
-        self.attribute("pkg.fmri")
-            .or_else(|| self.attribute("fmri")) // very old manifests
-            .map(str::parse)
-    }
-
-    /// Every file that has to be fetched to install the package: the contents
-    /// of files and licenses, signing certificates, and their chains.
-    ///
-    /// Contents used by several actions are listed once for each use.
-    pub fn payloads(&self) -> impl Iterator<Item = Result<Payload, PayloadError>> {
-        self.actions.iter().flat_map(payload::payloads)
+        Ok(Self {
+            fmri: builder.fmri.or(builder.old_fmri),
+            payloads: builder.payloads,
+        })
     }
 }
 
-fn parse_line(text: &str) -> Result<Option<Action>, ActionError> {
-    if text.is_empty() || text.starts_with('#') {
-        return Ok(None);
+#[derive(Default)]
+struct Builder {
+    fmri: Option<Result<Fmri, FmriError>>,
+    /// From the attribute that very old manifests have instead.
+    old_fmri: Option<Result<Fmri, FmriError>>,
+    payloads: Vec<Result<Payload, PayloadError>>,
+}
+
+impl Builder {
+    fn add(&mut self, line: &str) -> Result<(), ActionError> {
+        if line.is_empty() || line.starts_with('#') {
+            return Ok(());
+        }
+        let action = Action::parse(line)?;
+        if let Some((name, mut values)) = action.as_attribute() {
+            // If several actions set the attribute, the last of them counts.
+            match name {
+                "pkg.fmri" => self.fmri = values.next().map(str::parse),
+                "fmri" => self.old_fmri = values.next().map(str::parse),
+                _ => {}
+            }
+        }
+        self.payloads.extend(payload::payloads(&action));
+        Ok(())
     }
-    text.parse().map(Some)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::error::Error;
-    use std::io::{self, BufRead};
-
     use super::*;
+
+    fn parse(text: &str) -> Manifest {
+        Manifest::parse(text.lines()).unwrap()
+    }
+
+    fn fmri(text: &str) -> Option<String> {
+        parse(text).fmri.map(|fmri| fmri.unwrap().to_string())
+    }
 
     #[test]
     fn comments_blank_lines_and_continuations() {
-        let manifest = Manifest::parse(
-            concat!(
-                "# comment\n",
-                "\n",
-                "   \t\n",
-                "  # indented, continued \\\n",
-                "set name=still value=comment\n",
-                "set name=pkg.summary \\\n",
-                "    value=\"foo\"\r\n",
-                "set name=pkg.description value=\"foo \" \\\n",
-                "    \"bar baz\"",
-            )
-            .lines(),
-        )
-        .unwrap();
-        assert_eq!(manifest.actions().len(), 2);
-        assert_eq!(manifest.attribute("pkg.summary"), Some("foo"));
-        assert_eq!(manifest.attribute("pkg.description"), Some("foo bar baz"));
+        let text = concat!(
+            "# comment\n",
+            "\n",
+            "   \t\n",
+            "  # indented, continued \\\n",
+            "not an action\n",
+            "set name=pkg.fmri \\\r\n",
+            "    value=\"pkg:/a\" \\\n",
+            "    \"@1.0\"",
+        );
+        assert_eq!(fmri(text).unwrap(), "pkg:/a@1.0,5.11");
     }
 
     #[test]
@@ -142,59 +130,30 @@ mod tests {
 
     #[test]
     fn ignores_unfinished_continuation() {
-        for end in ["\\", "set name=c value=d \\"] {
-            let manifest = Manifest::parse(["set name=a value=b", end]).unwrap();
-            assert_eq!(manifest.actions().len(), 1);
+        for end in ["\\", "set name=pkg.fmri value=pkg:/b@1 \\"] {
+            let text = format!("set name=pkg.fmri value=pkg:/a@1\n{end}");
+            assert_eq!(fmri(&text).unwrap(), "pkg:/a@1,5.11");
         }
     }
 
     #[test]
-    fn attributes() {
-        let manifest = Manifest::parse(
-            concat!(
-                "set name=variant.arch value=i386 value=sparc\n",
-                "set name=twice value=1\n",
-                "set name=twice value=2\n",
-                "set short=form\n",
-                "set fmri=pkg:/a@1.0\n",
-                "set name=novalue other=x\n",
-                "dir name=twice value=3 path=usr\n",
-            )
-            .lines(),
-        )
-        .unwrap();
-        assert_eq!(manifest.attribute("variant.arch"), Some("i386"));
-        assert_eq!(manifest.attribute("twice"), Some("2"));
-        assert_eq!(manifest.attribute("short"), Some("form"));
-        assert_eq!(manifest.attribute("novalue"), None);
-        assert_eq!(
-            manifest.fmri().unwrap().unwrap().to_string(),
-            "pkg:/a@1.0,5.11"
-        );
-    }
-
-    #[test]
-    fn progressive_input() {
-        let parse = |text: &'static [u8]| {
-            Manifest::try_parse(
-                text.lines()
-                    .map(|line| line.map_err(Box::<dyn Error>::from)),
-            )
-        };
-        let manifest = parse(b"set name=a \\\r\n value=b\r\n").unwrap();
-        assert_eq!(manifest.attribute("a"), Some("b"));
-
-        let not_utf8 = parse(b"set name=a value=b\n\xff\n").unwrap_err();
-        assert!(not_utf8.is::<io::Error>());
-        let malformed = parse(b"set name=a value=b\nfile\n").unwrap_err();
-        assert!(malformed.is::<ParseError>());
-    }
-
-    #[test]
-    fn empty() {
-        let manifest = Manifest::parse("".lines()).unwrap();
-        assert!(manifest.actions().is_empty());
-        assert!(manifest.fmri().is_none());
-        assert_eq!(manifest.payloads().count(), 0);
+    fn package_name() {
+        for (text, expected) in [
+            ("", None),
+            ("set name=x value=pkg:/a@1", None),
+            ("depend fmri=pkg:/a@1 type=require", None),
+            ("set fmri=pkg:/a@1", Some("pkg:/a@1,5.11")),
+            (
+                "set pkg.fmri=pkg:/a@1\nset name=fmri value=pkg:/b@1",
+                Some("pkg:/a@1,5.11"),
+            ),
+            (
+                "set name=pkg.fmri value=pkg:/a@1\nset name=pkg.fmri value=pkg:/b@1 value=pkg:/c@1",
+                Some("pkg:/b@1,5.11"),
+            ),
+        ] {
+            assert_eq!(fmri(text).as_deref(), expected, "{text}");
+        }
+        assert!(parse("set name=pkg.fmri value=@").fmri.unwrap().is_err());
     }
 }

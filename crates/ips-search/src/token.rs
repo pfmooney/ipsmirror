@@ -37,7 +37,7 @@ const DEPENDENCY_TYPES: [&str; 10] = [
 ///
 /// Where the depot would ignore an action or fail, because it lacks something
 /// or has it twice, this returns whatever is there.
-pub(crate) fn tokens(action: &Action) -> Vec<Token<'_>> {
+pub(crate) fn tokens<'a>(action: &'a Action) -> Vec<Token<'a>> {
     let mut tokens = Tokens(Vec::new());
     match action.kind() {
         "set" => tokens.add_attribute(action),
@@ -294,7 +294,8 @@ mod tests {
     #[test]
     fn deep_package_name() {
         let stem = "a/".repeat(1000) + "b";
-        let action = format!("set name=pkg.fmri value={stem}").parse().unwrap();
+        let action = format!("set name=pkg.fmri value={stem}");
+        let action = Action::parse(&action).unwrap();
         let tokens = tokens(&action);
         assert_eq!(tokens.len(), MAX_NAME_ENDS + 2);
         assert!(tokens.iter().any(|token| token.text == stem));
@@ -302,7 +303,7 @@ mod tests {
 
     /// Lists tokens as `key=text(value)`, without the value if it is the key.
     fn list(action: &str) -> String {
-        let action = action.parse().unwrap();
+        let action = Action::parse(action).unwrap();
         let tokens = tokens(&action);
         let tokens = tokens.iter().map(|Token { key, text, value }| {
             if key == value {

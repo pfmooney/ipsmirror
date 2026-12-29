@@ -58,7 +58,7 @@ pub(crate) fn payloads(action: &Action) -> Vec<Result<Payload, PayloadError>> {
 
 /// The name of the content. Without a legacy hash, clients request it by its
 /// SHA-256 or else SHA-512/256 hash, but only as given by `pkg.content-hash`.
-fn name(action: &Action) -> Option<&str> {
+fn name<'a>(action: &'a Action) -> Option<&'a str> {
     action.hash().or_else(|| {
         SHA2.iter().find_map(|algorithm| {
             let prefix = format!("file:{algorithm}:");
@@ -214,7 +214,7 @@ mod tests {
     use super::*;
 
     fn all(line: &str) -> Vec<Result<Payload, PayloadError>> {
-        payloads(&line.parse().unwrap())
+        payloads(&Action::parse(line).unwrap())
     }
 
     fn strings(digests: &[Digest]) -> Vec<String> {

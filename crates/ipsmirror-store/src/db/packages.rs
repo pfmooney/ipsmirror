@@ -166,7 +166,7 @@ impl Database {
                 ":size": file.size,
                 ":sha1": file.digests.sha1.as_ref().map(ContentHash::as_str),
             })?;
-            insert_payloads(tx, tx.last_insert_rowid(), manifest.payloads())?;
+            insert_payloads(tx, tx.last_insert_rowid(), &manifest.payloads)?;
             delete_orphaned_payloads(tx, &old_payloads)?;
             Ok(old_sha1)
         })
@@ -246,7 +246,7 @@ const FIND_PAYLOAD: &str = "SELECT id FROM payload
 fn insert_payloads(
     tx: &Transaction,
     package_id: i64,
-    payloads: impl Iterator<Item = Result<Payload, PayloadError>>,
+    payloads: &[Result<Payload, PayloadError>],
 ) -> Result<()> {
     let mut select = tx.prepare_cached(FIND_PAYLOAD)?;
     let mut insert = tx.prepare_cached(
@@ -261,7 +261,7 @@ fn insert_payloads(
             Ok(payload) => payload,
             Err(error) => {
                 tracing::warn!(
-                    error = %ips_types::WithCauses(&error),
+                    error = %ips_types::WithCauses(error),
                     "ignoring invalid file reference in manifest"
                 );
                 continue;

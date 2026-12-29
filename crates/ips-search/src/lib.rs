@@ -177,7 +177,7 @@ impl Query {
                 if !tree.may_match_line(&text) && !hides_tokens(line) {
                     return None;
                 }
-                let action: Action = line.parse().ok()?;
+                let action = Action::parse(line).ok()?;
                 let target = Target::new(&package, &text, &action, self.case_sensitive);
                 let hits = tree.hits(&target, None);
                 let found = target.tokens.iter().zip(hits).filter(|(_, hit)| *hit);

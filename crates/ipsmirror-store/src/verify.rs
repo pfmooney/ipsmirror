@@ -250,8 +250,8 @@ pub(crate) fn check_manifest(
                 || fmri.publisher().is_none()
                 || fmri.publisher() == package.fmri.publisher())
     };
-    match manifest.fmri() {
-        Some(Ok(fmri)) if is_same(&fmri) => {}
+    match &manifest.fmri {
+        Some(Ok(fmri)) if is_same(fmri) => {}
         None if expected.is_some() => {}
         _ => return Err(Rejection::WrongPackage),
     }
