@@ -5,6 +5,18 @@ metadata and downloads package files when they are first requested, so that `pkg
 does not need many slow round trips to a distant server. What it has stored stays
 available while the upstream is down.
 
+- Serves several repositories, each with a main source and optional mirrors
+- Gets each package file from the source that should deliver it first, and tries the
+  others if that fails
+- Checks manifests against the catalog, and package files against the manifests,
+  before storing them
+- Sends package files to the client while they are still being downloaded
+- Answers `pkg search` from its own copy of the manifests
+- Repositories can be added, changed and removed while it runs
+
+Publishing is not supported. Each repository has a single publisher, and clients
+connect over plain HTTP, unless there is a reverse proxy for TLS.
+
 The tests pass on Linux and illumos, and a full `pkg update` through a server on
 Linux worked. What is still untested is in [doc/status.md](doc/status.md).
 
