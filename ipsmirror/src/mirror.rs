@@ -40,7 +40,8 @@ pub const ATTRS: &str = "catalog.attrs";
 /// Limits what is received for a catalog with all its files. The files of a repo
 /// with 837 package versions add up to 0.95 MB, so this is for almost a million.
 const MAX_CATALOG: u64 = if cfg!(test) { MIB } else { 1024 * MIB };
-const MAX_MANIFEST: u64 = 64 * MIB;
+/// Manifests of almost 100 MiB exist.
+const MAX_MANIFEST: u64 = 512 * MIB;
 const MIB: u64 = 1024 * 1024;
 
 /// All repositories with their sources, which can only be changed through this
