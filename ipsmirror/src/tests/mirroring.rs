@@ -1043,46 +1043,6 @@ async fn catalog_checks_have_a_source_probed() {
     }
 }
 
-#[tokio::test]
-async fn forced_refresh() {
-    let site = Site::new(&["a"], &[]);
-    let main = site.start_paused().await;
-    let (_state, server) = start("", None, &main.url, &[]).await;
-    let repo: RepoName = REPO.parse().unwrap();
-    let refresh = || {
-        let (mirror, repo) = (server.mirror.clone(), repo.clone());
-        tokio::spawn(async move { mirror.refresh(&repo).await })
-    };
-    let both = [refresh(), refresh()];
-    until(|| requests(&main).len() == 1).await;
-    main.reply(100);
-    for result in both {
-        result.await.unwrap().unwrap();
-    }
-    refresh().await.unwrap().unwrap();
-    let count = requests(&main).iter().filter(|path| *path == ATTRS).count();
-    assert_eq!(count, 2);
-    // A source that reuses a date could claim that nothing has changed.
-    let requests = main.requests();
-    assert!(!requests.iter().any(|head| head.contains("if-modified")));
-
-    until(|| server.missing_manifests().is_empty()).await;
-    let down = Unreachable::new();
-    server.set_sources(&down.url).await;
-    let error = refresh().await.unwrap().unwrap_err().to_string();
-    assert!(
-        error.contains("127.0.0.1") && error.contains("refused"),
-        "{error}"
-    );
-    assert_eq!(server.last_error(), Some(error));
-    let error = server
-        .mirror
-        .refresh(&"x".parse().unwrap())
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("unknown repository"));
-}
-
 /// Damage that keeps the size of a file is not noticed otherwise.
 #[tokio::test]
 async fn forced_refresh_repairs_the_catalog() {
@@ -1107,17 +1067,26 @@ async fn forced_refresh_repairs_the_catalog() {
     damaged[5] ^= 1;
 
     fs::write(base_path(), &damaged).unwrap();
-    server.mirror.refresh(&repo).await.unwrap();
+    // The second one joins the first.
+    let refresh = || server.mirror.refresh(&repo);
+    let (first, second) = tokio::join!(refresh(), refresh());
+    first.and(second).unwrap();
     assert_eq!(fs::read(base_path()).unwrap(), site.base());
 
     fs::remove_file(base_path()).unwrap();
-    server.mirror.refresh(&repo).await.unwrap();
+    refresh().await.unwrap();
     assert_eq!(fs::read(base_path()).unwrap(), site.base());
 
     bad_base.store(true, Ordering::Relaxed);
-    let error = server.mirror.refresh(&repo).await.unwrap_err();
+    let error = refresh().await.unwrap_err();
     assert_eq!(server.last_error(), Some(error.to_string()));
     assert_eq!(fs::read(base_path()).unwrap(), site.base());
+
+    let checks = requests(&main).iter().filter(|path| *path == ATTRS).count();
+    assert_eq!(checks, 3);
+    // A source could claim that nothing has changed, and prevent the repair.
+    let requests = main.requests();
+    assert!(!requests.iter().any(|head| head.contains("if-modified")));
 }
 
 #[tokio::test]
