@@ -245,9 +245,9 @@ fn killed_while_removing_a_repo() {
 
 /// Adds and removes files until killed.
 fn churn(store: &Store) {
-    for round in 0.. {
+    for level in (1..=9).cycle() {
         for i in 0..10 {
-            put_content(store, i, 1 + round % 9);
+            put_content(store, i, level);
         }
         let half = FileFilter {
             min_size: Some(list_files(store)[5].size),

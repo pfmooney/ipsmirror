@@ -22,7 +22,7 @@ Linux worked. What is still untested is in [doc/status.md](doc/status.md).
 
 ## Quick start
 
-Building needs Rust 1.92 or later and a C compiler (for SQLite and the TLS
+Building needs Rust 1.95 or later and a C compiler (for SQLite and the TLS
 library):
 
 ```sh

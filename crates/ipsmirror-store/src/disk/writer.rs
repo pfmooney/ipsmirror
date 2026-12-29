@@ -26,7 +26,7 @@ impl Budget {
     fn take(&self, bytes: u64) -> io::Result<()> {
         let subtract = |left: u64| left.checked_sub(bytes);
         self.0
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, subtract)
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, subtract)
             .map(|_| ())
             .map_err(|_| io::Error::new(ErrorKind::FileTooLarge, "size limit exceeded"))
     }
